@@ -55,10 +55,10 @@ GATE_REQUIRED = {"class", "timeout", "steps"}
 GATE_KEYS = GATE_REQUIRED | {"env"}
 FAMILY_KEYS = {
     "service": {"family", "gates", "image_timeout", "image_env", "deploy_url", "multi_arch", "image_smoke", "site",
-                "image_arch", "image_on_every_push", "deploy_rebuild", "registry"},
-    "package": {"family", "gates", "release_install", "release_install_env", "release_env"},
+                "image_arch", "image_on_every_push", "deploy_rebuild", "registry", "release_push"},
+    "package": {"family", "gates", "release_install", "release_install_env", "release_env", "release_push"},
     "image": {"family", "gates", "note", "image_timeout", "image_on_pull_request", "deploy_url", "registry"},
-    "images": {"family", "gates", "note", "images", "deploy_url", "registry"},
+    "images": {"family", "gates", "note", "images", "deploy_url", "registry", "release_push"},
     "tag-release": {"family", "gates", "note", "release_script", "release_timeout"},
     "lint": {"family"},
     "verify": {"family", "gates", "note"},
@@ -395,20 +395,66 @@ def needing(jobs):
     return jobs[0] if len(jobs) == 1 else jobs
 
 
-def release_job(gates, install=False, release_env=None, version_output=False, push_only=False, install_env=None):
+# A protected main takes no push from the job's own token (homelab HL-1140), so a repo whose main
+# forgejo_branch_protections guards releases through its deploy key, the one pusher the rule allows
+# (deploy_key_push), as the trading repos do (HL-797). Reads stay on HTTPS with the job's token, and
+# only a push is rewritten to SSH. homelab's forgejo role makes the key and writes both secrets for each
+# repo in forgejo_release_deploy_keys; the host key comes from the forge itself, never a copy here.
+RELEASE_PUSH = ("token", "deploy_key")
+DEPLOY_KEY_PUSH_ENV = {
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_1": "url.ssh://git@forgejo.lepaux.com:2222/.pushInsteadOf",
+    "GIT_CONFIG_VALUE_1": "https://forgejo.lepaux.com/",
+    "RELEASE_DEPLOY_KEY": "${{ secrets.RELEASE_DEPLOY_KEY }}",
+    "RELEASE_KNOWN_HOSTS": "${{ secrets.RELEASE_KNOWN_HOSTS }}",
+}
+DEPLOY_KEY_PUSH_RUN = (
+    "set -eu\n"
+    '[ "$GITHUB_SERVER_URL" = https://forgejo.lepaux.com ] \\\n'
+    '  || { echo "::error::the push rewrite names forgejo.lepaux.com, the server is $GITHUB_SERVER_URL"; exit 1; }\n'
+    '[ -n "$RELEASE_DEPLOY_KEY" ] && [ -n "$RELEASE_KNOWN_HOSTS" ] || {\n'
+    '  echo "::error::RELEASE_DEPLOY_KEY or RELEASE_KNOWN_HOSTS is not set (homelab forgejo_release_deploy_keys, converge srv-apps)"; exit 1; }\n'
+    'keys="$(mktemp -d)"\n'
+    "trap 'rm -rf \"$keys\"' EXIT\n"
+    """printf '%s\\n' "$RELEASE_DEPLOY_KEY" > "$keys/id"; chmod 600 "$keys/id"\n"""
+    """printf '%s\\n' "$RELEASE_KNOWN_HOSTS" > "$keys/known_hosts"\n"""
+    "unset RELEASE_DEPLOY_KEY RELEASE_KNOWN_HOSTS\n"
+    'export GIT_SSH_COMMAND="ssh -i $keys/id -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes'
+    ' -o UserKnownHostsFile=$keys/known_hosts"\n'
+    f"{SEMANTIC_RELEASE}\n"
+)
+
+
+def release_push_key(repo, entry):
+    """Whether the release pushes with the repo's deploy key; `token`, the default, is the job's own."""
+    mode = entry.get("release_push", "token")
+    if mode not in RELEASE_PUSH:
+        raise RenderError(f"{repo}: release_push must be one of {list(RELEASE_PUSH)}, not {mode!r}")
+    return mode == "deploy_key"
+
+
+def release_job(gates, install=False, release_env=None, version_output=False, push_only=False, install_env=None,
+                deploy_key=False):
     """`push_only`: the file triggers on a push alone, so the condition is the trigger's already.
     `install_env`: the Install step's own env, for a package whose dependencies are private (homelab
-    HL-945: a read token), so the push token in release_env never reaches `npm ci`."""
+    HL-945: a read token), so the push token in release_env never reaches `npm ci`.
+    `deploy_key`: the release commit and tag ride SSH as the repo's deploy key (release_push)."""
     steps = [RELEASE_CHECKOUT]
     if install:
         # npm publish's prepublishOnly builds, so this job needs the dependencies too. No scripts,
         # as `prepare` would install husky before the release commit, which would then run the hooks.
         steps.append({"name": "Install", **({"env": install_env} if install_env else {}),
                       "run": "npm ci --no-audit --no-fund --ignore-scripts"})
+    env = {**GIT_AUTH, "FORGEJO_TOKEN": "${{ github.token }}", **(release_env or {})}
+    if deploy_key:
+        clash = set(env) & set(DEPLOY_KEY_PUSH_ENV) - {"GIT_CONFIG_COUNT"}
+        if clash:
+            raise RenderError(f"release_env sets {sorted(clash)}, which the deploy-key push owns")
+        env.update(DEPLOY_KEY_PUSH_ENV)
     steps.append({
         "name": "Run semantic-release (forge)",
-        "env": {**GIT_AUTH, "FORGEJO_TOKEN": "${{ github.token }}", **(release_env or {})},
-        "run": SEMANTIC_RELEASE,
+        "env": env,
+        "run": DEPLOY_KEY_PUSH_RUN if deploy_key else SEMANTIC_RELEASE,
     })
     job = {"needs": needing(list(gates))} if gates else {}
     if not push_only:
@@ -784,7 +830,8 @@ def service_workflow(repo, entry, deploy_step_run, events=SERVICE_EVENTS):
     gates = gate_jobs(repo, entry)
     jobs = dict(gates)
     if "push" in events:
-        jobs["release"] = release_job(gates, version_output=True, push_only=events == {"push"})
+        jobs["release"] = release_job(gates, version_output=True, push_only=events == {"push"},
+                                      deploy_key=release_push_key(repo, entry))
     jobs.update(service_publishers(repo, entry, gates, events))
     deploy = service_deploy(entry, jobs, deploy_step_run)
     if deploy:
@@ -816,7 +863,7 @@ def package_workflow(repo, entry):
             raise RenderError(f"{repo}: release_install_env must not carry FORGE_REGISTRY_TOKEN")
     jobs["release"] = release_job(
         gates, install=entry.get("release_install", False), release_env=entry.get("release_env"),
-        install_env=install_env)
+        install_env=install_env, deploy_key=release_push_key(repo, entry))
     return {"name": "CI/CD", "on": GATED_TRIGGERS, "jobs": jobs}, ""
 
 
@@ -859,7 +906,7 @@ def images_workflow(repo, entry, deploy_step_run):
     them. `always()` lets a hand dispatch past the release it skips; only a release or a dispatch builds,
     since a build moves a `latest` that something else may be pulling."""
     gates = gate_jobs(repo, entry)
-    release = release_job(gates, version_output=True)
+    release = release_job(gates, version_output=True, deploy_key=release_push_key(repo, entry))
     green = " && ".join(f"needs.{g}.result == 'success'" for g in gates)
     version = "needs.release.outputs.version"
     guard = {

@@ -520,6 +520,39 @@ refuses("an empty install env", "homelab-grafana-generator",
 refuses("the push token in the release install", "homelab-grafana-generator",
         {**table["homelab-grafana-generator"], "release_install_env": {"NODE_AUTH_TOKEN": rr.FORGE_TOKEN}},
         "must not carry FORGE_REGISTRY_TOKEN")
+
+# HL-1140: a repo whose main is protected releases through its deploy key. The option changes the release
+# step alone: the key reaches no gate job, and a repo without it keeps the job token's push.
+def release_step(wf):
+    return next(st for st in wf["jobs"]["release"]["steps"] if st["name"] == "Run semantic-release (forge)")
+
+def secrets_outside_release(wf):
+    return [j for j, job in wf["jobs"].items() if j != "release" and "RELEASE_DEPLOY_KEY" in yaml.safe_dump(job)]
+
+for fam_repo in (package, service):
+    keyed = yaml.safe_load(rr.render_repo(fam_repo, {**table[fam_repo], "release_push": "deploy_key"}, DEPLOY))
+    st = release_step(keyed)
+    check(f"{fam_repo}: a deploy-key release reads the key and the forge's host key from secrets",
+          st["env"].get("RELEASE_DEPLOY_KEY") == "${{ secrets.RELEASE_DEPLOY_KEY }}"
+          and st["env"].get("RELEASE_KNOWN_HOSTS") == "${{ secrets.RELEASE_KNOWN_HOSTS }}")
+    check(f"{fam_repo}: a deploy-key release rewrites only the push to the forge's SSH",
+          st["env"]["GIT_CONFIG_COUNT"] == "2"
+          and st["env"]["GIT_CONFIG_KEY_1"] == "url.ssh://git@forgejo.lepaux.com:2222/.pushInsteadOf"
+          and st["env"]["GIT_CONFIG_VALUE_1"] == "https://forgejo.lepaux.com/"
+          and st["env"]["GIT_CONFIG_KEY_0"].endswith(".extraHeader"))
+    check(f"{fam_repo}: a deploy-key release pins the host key and still runs the forge release",
+          "StrictHostKeyChecking=yes" in st["run"] and "UserKnownHostsFile=$keys/known_hosts" in st["run"]
+          and st["run"].rstrip().endswith(rr.SEMANTIC_RELEASE) and "unset RELEASE_DEPLOY_KEY" in st["run"])
+    check(f"{fam_repo}: the deploy key reaches no job but the release", secrets_outside_release(keyed) == [])
+    st0 = release_step(rendered[fam_repo])
+    check(f"{fam_repo}: without release_push the release keeps the job token's push",
+          "RELEASE_DEPLOY_KEY" not in st0["env"] and st0["env"]["GIT_CONFIG_COUNT"] == "1" and st0["run"] == rr.SEMANTIC_RELEASE)
+refuses("an unknown release_push", package, {**table[package], "release_push": "ssh"}, "release_push must be one of")
+refuses("a release_env that sets the push rewrite", package,
+        {**table[package], "release_push": "deploy_key", "release_env": {"GIT_CONFIG_KEY_1": "x"}},
+        "which the deploy-key push owns")
+refuses("release_push on a family that pushes no release commit", lint, {**table[lint], "release_push": "deploy_key"},
+        "does not carry")
 pages = next(r for r, e in table.items() if e["family"] == "pages")
 refuses("a site with no served proof", pages, {k: v for k, v in table[pages].items() if k != "served"}, "missing")
 refuses("a site split over two jobs", pages, {**table[pages], "gates": {**table[pages]["gates"], "extra": table[pages]["gates"]["publish"]}}, "one job")
