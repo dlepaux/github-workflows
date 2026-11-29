@@ -408,6 +408,7 @@ homelab-grafana-generator:
     NODE_AUTH_TOKEN: ${{ secrets.FORGE_PACKAGE_READ_TOKEN }}
   release_env:
     NODE_AUTH_TOKEN: "${{ ((github.event_name == 'schedule' && (github.ref == 'main' || github.ref == 'refs/heads/main')) || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')) && secrets.FORGE_REGISTRY_TOKEN || '' }}"
+  release_push: deploy_key
 homelab-nginx-generator:
   family: package
   gates:
