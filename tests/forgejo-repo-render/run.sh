@@ -544,7 +544,8 @@ for fam_repo in (package, service):
           "StrictHostKeyChecking=yes" in st["run"] and "UserKnownHostsFile=$keys/known_hosts" in st["run"]
           and st["run"].rstrip().endswith(rr.SEMANTIC_RELEASE) and "unset RELEASE_DEPLOY_KEY" in st["run"])
     check(f"{fam_repo}: the deploy key reaches no job but the release", secrets_outside_release(keyed) == [])
-    st0 = release_step(rendered[fam_repo])
+    bare = {k: v for k, v in table[fam_repo].items() if k != "release_push"}
+    st0 = release_step(yaml.safe_load(rr.render_repo(fam_repo, bare, DEPLOY)))
     check(f"{fam_repo}: without release_push the release keeps the job token's push",
           "RELEASE_DEPLOY_KEY" not in st0["env"] and st0["env"]["GIT_CONFIG_COUNT"] == "1" and st0["run"] == rr.SEMANTIC_RELEASE)
 refuses("an unknown release_push", package, {**table[package], "release_push": "ssh"}, "release_push must be one of")
