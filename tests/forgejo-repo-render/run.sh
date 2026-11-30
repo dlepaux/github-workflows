@@ -1138,6 +1138,79 @@ for name, script, word in [
 check("the by-digest output's push=true is the push the check reads, not push-by-digest=true",
       rr.forge_script_faults(BY_DIGEST_SCRIPT.replace(",push=true", ",push=false")) == ["does not push"])
 
+# A sibling whose config/services.yaml feeds srv-apps' generated config asks srv-apps to move its
+# sources lock (homelab HL-1153). srv-apps itself never does, and srv-media's call follows its publish.
+TRIGGER = rr.SOURCES_LOCK_FILE
+triggering = sorted(r for r, e in table.items() if TRIGGER in rr.files_of(e))
+check(f"the six siblings with a sources-lock trigger ({triggering})", triggering == [
+    "srv-core", "srv-runner-1", "srv-runner-2", "srv-runner-3", "srv-swiss", "vps-edge"])
+for repo in triggering:
+    trig = yaml.safe_load(rr.render_file(repo, table[repo], TRIGGER, DEPLOY))
+    check(f"{repo}: the trigger runs on a services.yaml change on main, or by hand", trig["on"] == {
+        "push": {"branches": ["main"], "paths": ["config/services.yaml", f".forgejo/workflows/{TRIGGER}"]},
+        "workflow_dispatch": {}})
+    (step,) = trig["jobs"]["trigger"]["steps"]
+    check(f"{repo}: the key comes from its own secret", step["env"]["KEY"] == "${{ secrets.SOURCES_LOCK_TRIGGER_KEY }}")
+    check(f"{repo}: the key never reaches the run line", "secrets." not in step["run"])
+    check(f"{repo}: the trigger leaves the repo's own workflow as it was",
+          rr.render_file(repo, table[repo], rr.files_of(table[repo])[0], DEPLOY) == rr.render_repo(repo, table[repo], DEPLOY))
+check("srv-apps does not trigger itself", TRIGGER not in rr.files_of(table["srv-apps"]))
+pages = next(r for r, e in table.items() if e["family"] == "pages")
+refuses("a trigger on a pages repo", pages, {**table[pages], "sources_lock_trigger": True}, "sources_lock_trigger")
+for bad in ("yes", 1, None):
+    try:
+        rr.files_of({"family": "lint", "sources_lock_trigger": bad})
+    except RenderError as e:
+        check(f"refused: sources_lock_trigger {bad!r} ({e})", "true or false" in str(e))
+    else:
+        check(f"refused: sources_lock_trigger {bad!r}", False)
+
+# The step itself, run against a stub curl: what it answers for each outcome, and that the key goes
+# to curl on stdin, never in its argv (a runner's /proc/<pid>/cmdline is world-readable).
+STUB_CURL = """#!/bin/sh
+n=$(($(cat "$STUB/calls" 2>/dev/null || echo 0) + 1)); echo "$n" > "$STUB/calls"
+printf '%s\\n' "$*" >> "$STUB/argv"; cat >> "$STUB/stdin"
+out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+echo "stub body" > "$out"
+rc=$(sed -n "${n}p" "$STUB/rcs"); [ -n "$rc" ] || rc=$(tail -1 "$STUB/rcs")
+[ "$rc" = 0 ] && printf '%s' "$STUB_CODE"
+exit "$rc"
+"""
+def trigger_step(key, rcs, code="202"):
+    stub = tempfile.mkdtemp()
+    for name, body in (("curl", STUB_CURL), ("sleep", "#!/bin/sh\nexit 0\n")):
+        with open(f"{stub}/{name}", "w") as f:
+            f.write(body)
+        os.chmod(f"{stub}/{name}", 0o755)
+    with open(f"{stub}/rcs", "w") as f:
+        f.write("\n".join(map(str, rcs)) + "\n")
+    env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "STUB": stub, "STUB_CODE": code,
+           "KEY": key, "URL": rr.SOURCES_LOCK_URL}
+    run = subprocess.run(["bash", "-c", rr.SOURCES_LOCK_RUN], env=env, text=True, capture_output=True)
+    read = lambda name: open(f"{stub}/{name}").read() if os.path.exists(f"{stub}/{name}") else ""
+    return run.returncode, run.stdout, int(read("calls") or 0), read("argv"), read("stdin")
+
+KEY = "k3y-0123abcd"
+for code in ("200", "202"):
+    rc, out, calls, argv, stdin = trigger_step(KEY, [0], code)
+    check(f"HTTP {code} is a dispatch", rc == 0 and "dispatched" in out and calls == 1)
+    check(f"HTTP {code}: the key is on curl's stdin and nowhere in its argv",
+          KEY not in argv and stdin == f'header = "Authorization: Bearer {KEY}"\n')
+rc, out, calls, *_ = trigger_step(KEY, [0], "429")
+check("HTTP 429 warns and stays green", rc == 0 and "::warning::" in out and calls == 1)
+for code in ("401", "500"):
+    rc, out, calls, *_ = trigger_step(KEY, [0], code)
+    check(f"HTTP {code} turns the run red, once", rc == 1 and f"HTTP {code}" in out and calls == 1)
+rc, out, calls, *_ = trigger_step(KEY, [7, 6, 0])
+check("an unreachable webhook is retried, and a later success counts", rc == 0 and calls == 3 and "dispatched" in out)
+rc, out, calls, *_ = trigger_step(KEY, [35])
+check("unreachable three times turns the run red", rc == 1 and calls == 3 and "unreachable 3 times" in out)
+rc, out, calls, *_ = trigger_step(KEY, [28])
+check("a call that may have arrived is never sent twice", rc == 1 and calls == 1 and "curl exit 28" in out)
+for name, key in (("empty", ""), ("a double quote", 'a"b'), ("a backslash", "a\\b"), ("a newline", "a\nb")):
+    rc, out, calls, *_ = trigger_step(key, [0])
+    check(f"a key holding {name} is refused before any call", rc == 1 and calls == 0 and "::error::" in out)
+
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
 PY

@@ -479,16 +479,21 @@ srv-apps:
   family: lint
 srv-core:
   family: lint
+  sources_lock_trigger: true
 srv-media:
   family: lint
 srv-runner-1:
   family: lint
+  sources_lock_trigger: true
 srv-runner-2:
   family: lint
+  sources_lock_trigger: true
 srv-runner-3:
   family: lint
+  sources_lock_trigger: true
 srv-swiss:
   family: lint
+  sources_lock_trigger: true
 naja-miner:
   family: verify
   note: |
@@ -1149,6 +1154,8 @@ getshortlisted-api:
 
 vps-edge:
   family: verify
+  # Its config/services.yaml is a source of srv-apps' generated config (homelab HL-1153).
+  sources_lock_trigger: true
   note: |-
     ufw does NOT govern Docker-published ports on this host, as Docker's own rules run ahead of ufw's
     INPUT chain: a `ports:` line in a compose file IS the firewall, and this lint is what reviews it.

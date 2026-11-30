@@ -60,8 +60,8 @@ FAMILY_KEYS = {
     "image": {"family", "gates", "note", "image_timeout", "image_on_pull_request", "deploy_url", "registry"},
     "images": {"family", "gates", "note", "images", "deploy_url", "registry", "release_push"},
     "tag-release": {"family", "gates", "note", "release_script", "release_timeout"},
-    "lint": {"family"},
-    "verify": {"family", "gates", "note"},
+    "lint": {"family", "sources_lock_trigger"},
+    "verify": {"family", "gates", "note", "sources_lock_trigger"},
     "pages": {"family", "gates", "note", "site_dir", "served"},
 }
 ALWAYS_PRESENT = {
@@ -353,6 +353,41 @@ SPLIT_NOTE = """\
 """
 LINT_NOTE = """\
 # Layer 1 of the three-layer auth model: every compose service is loopback-bound or allowlisted.
+"""
+
+# A source of srv-apps' generated config (its config/sources.lock) asks srv-apps to move the lock when
+# its services.yaml changes (homelab HL-1153): the webhook's sources-lock service dispatches srv-apps'
+# sources-lock workflow. `sources_lock_trigger: true` in repos.yml adds this file to the repo's own.
+SOURCES_LOCK_FILE = "sources-lock-trigger.yml"
+SOURCES_LOCK_URL = "https://apps.webhook.lepaux.com/deploy"
+SOURCES_LOCK_NOTE = """\
+# Asks srv-apps to move config/sources.lock to this repo's new head (homelab HL-1153). srv-apps' daily
+# sources-lock run is the backstop, so a call the webhook rate-limits loses nothing and stays green.
+"""
+# The key reaches curl on stdin, never argv: a runner's /proc/<pid>/cmdline is world-readable. Only a
+# request that never reached the webhook is retried; a second dispatch would cost a run, not break one.
+SOURCES_LOCK_RUN = r"""set -uo pipefail
+[ -n "$KEY" ] || { echo "::error::SOURCES_LOCK_TRIGGER_KEY is empty: homelab's forgejo_actions_repo_secrets does not hand it to this repo"; exit 1; }
+case "$KEY" in
+  *'"'*|*'\'*|*$'\n'*) echo "::error::The key holds a double quote, a backslash or a newline, so it cannot be sent safely"; exit 1 ;;
+esac
+body=$(mktemp)
+for attempt in 1 2 3; do
+  rc=0
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "$KEY" | curl -K - -s -o "$body" -w '%{http_code}' \
+    --connect-timeout 10 --max-time 60 -X POST "$URL") || rc=$?
+  case "$rc" in
+    0) break ;;
+    6|7|35) echo "::warning::Attempt $attempt never reached the webhook (curl exit $rc)"; [ "$attempt" -lt 3 ] && sleep 20 ;;
+    *) echo "::error::The call may have reached the webhook and failed (curl exit $rc). srv-apps' daily run picks the change up."; exit 1 ;;
+  esac
+done
+[ "$rc" -eq 0 ] || { echo "::error::The webhook at $URL was unreachable 3 times. srv-apps' daily run picks the change up."; exit 1; }
+case "$code" in
+  200|202) echo "srv-apps' sources-lock workflow dispatched (HTTP $code)" ;;
+  429) echo "::warning::The webhook's sources-lock cap is spent this hour (HTTP 429). srv-apps' daily run picks the change up." ;;
+  *) echo "::error::The webhook answered HTTP $code: $(head -c 300 "$body")"; exit 1 ;;
+esac
 """
 
 
@@ -1040,6 +1075,32 @@ def lint_workflow():
     return workflow, LINT_NOTE
 
 
+def sources_lock_workflow():
+    workflow = {
+        "enable-email-notifications": True,
+        "name": "sources-lock-trigger",
+        "on": {
+            # Its own file too, so a render change proves the call once.
+            "push": {"branches": ["main"], "paths": ["config/services.yaml", f".forgejo/workflows/{SOURCES_LOCK_FILE}"]},
+            "workflow_dispatch": {},
+        },
+        "jobs": {
+            "trigger": {
+                "name": "ask srv-apps to move its sources lock",
+                "runs-on": runs_on("medium"),
+                "timeout-minutes": 5,
+                "steps": [{
+                    "name": "Call the webhook's sources-lock service",
+                    "env": {"URL": SOURCES_LOCK_URL, "KEY": "${{ secrets.SOURCES_LOCK_TRIGGER_KEY }}"},
+                    "run": SOURCES_LOCK_RUN,
+                }],
+            },
+        },
+    }
+    return HEADER + SOURCES_LOCK_NOTE + yaml.dump(workflow, Dumper=BlockDumper, sort_keys=False, width=1000,
+                                                    allow_unicode=True)
+
+
 def render_repo(repo, entry, deploy_step_run, events=SERVICE_EVENTS):
     """One workflow. `events` scopes a service's (see SERVICE_FILES); the other families have one file."""
     family = entry.get("family")
@@ -1078,13 +1139,19 @@ def files_of(entry):
         return list(SERVICE_FILES)
     if family not in WORKFLOW_FILE:
         raise RenderError(f"unknown family {family}")
-    return [WORKFLOW_FILE[family]]
+    trigger = entry.get("sources_lock_trigger", False)
+    if not isinstance(trigger, bool):
+        raise RenderError(f"sources_lock_trigger must be true or false, not {trigger!r}")
+    return [WORKFLOW_FILE[family]] + ([SOURCES_LOCK_FILE] if trigger else [])
 
 
 def render_file(repo, entry, name, deploy_step_run):
     """The file sync-repos.sh writes as `name`."""
     if name not in files_of(entry):
         raise RenderError(f"{repo}: renders {files_of(entry)}, not {name}")
+    if name == SOURCES_LOCK_FILE:
+        checked_keys(repo, entry, FAMILY_KEYS[entry["family"]], ALWAYS_PRESENT[entry["family"]])
+        return sources_lock_workflow()
     if entry["family"] == "service":
         return render_repo(repo, entry, deploy_step_run, SERVICE_FILES[name])
     return render_repo(repo, entry, deploy_step_run)
