@@ -361,8 +361,8 @@ LINT_NOTE = """\
 SOURCES_LOCK_FILE = "sources-lock-trigger.yml"
 SOURCES_LOCK_URL = "https://apps.webhook.lepaux.com/deploy"
 SOURCES_LOCK_NOTE = """\
-# Asks srv-apps to move config/sources.lock to this repo's new head (homelab HL-1153). srv-apps' daily
-# sources-lock run is the backstop, so a call the webhook rate-limits loses nothing and stays green.
+# Asks srv-apps to move config/sources.lock to this repo's new head (homelab HL-1153). srv-apps'
+# scheduled sources-lock run is the backstop, so a call the webhook rate-limits loses nothing and stays green.
 """
 # The key reaches curl on stdin, never argv: a runner's /proc/<pid>/cmdline is world-readable. Only a
 # request that never reached the webhook is retried; a second dispatch would cost a run, not break one.
@@ -379,13 +379,13 @@ for attempt in 1 2 3; do
   case "$rc" in
     0) break ;;
     6|7|35) echo "::warning::Attempt $attempt never reached the webhook (curl exit $rc)"; [ "$attempt" -lt 3 ] && sleep 20 ;;
-    *) echo "::error::The call may have reached the webhook and failed (curl exit $rc). srv-apps' daily run picks the change up."; exit 1 ;;
+    *) echo "::error::The call may have reached the webhook and failed (curl exit $rc). srv-apps' scheduled run picks the change up."; exit 1 ;;
   esac
 done
-[ "$rc" -eq 0 ] || { echo "::error::The webhook at $URL was unreachable 3 times. srv-apps' daily run picks the change up."; exit 1; }
+[ "$rc" -eq 0 ] || { echo "::error::The webhook at $URL was unreachable 3 times. srv-apps' scheduled run picks the change up."; exit 1; }
 case "$code" in
   200|202) echo "srv-apps' sources-lock workflow dispatched (HTTP $code)" ;;
-  429) echo "::warning::The webhook's sources-lock cap is spent this hour (HTTP 429). srv-apps' daily run picks the change up." ;;
+  429) echo "::warning::The webhook's sources-lock cap is spent this hour (HTTP 429). srv-apps' scheduled run picks the change up." ;;
   *) echo "::error::The webhook answered HTTP $code: $(head -c 300 "$body")"; exit 1 ;;
 esac
 """
