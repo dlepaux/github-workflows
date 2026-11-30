@@ -1186,7 +1186,12 @@ def trigger_step(key, rcs, code="202"):
         f.write("\n".join(map(str, rcs)) + "\n")
     env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "STUB": stub, "STUB_CODE": code,
            "KEY": key, "URL": rr.SOURCES_LOCK_URL}
-    run = subprocess.run(["bash", "-c", rr.SOURCES_LOCK_RUN], env=env, text=True, capture_output=True)
+    # No stdin of its own, so a step that stops feeding curl the key fails here instead of hanging.
+    try:
+        run = subprocess.run(["bash", "-c", rr.SOURCES_LOCK_RUN], env=env, text=True, capture_output=True,
+                             stdin=subprocess.DEVNULL, timeout=30)
+    except subprocess.TimeoutExpired:
+        return -1, "timed out", 0, "", ""
     read = lambda name: open(f"{stub}/{name}").read() if os.path.exists(f"{stub}/{name}") else ""
     return run.returncode, run.stdout, int(read("calls") or 0), read("argv"), read("stdin")
 
