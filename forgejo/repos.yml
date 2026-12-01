@@ -901,6 +901,30 @@ hermes-image:
   image_on_pull_request: true
   # Publishes to the forge registry (HL-843): GitHub and GHCR are leaving (HL-508).
   registry: forge
+kaneo-plugin-agents:
+  family: verify
+  note: |-
+    The Agents plugin for Kaneo (KAN-9): type-checks, lints, checks the formatting of, tests and builds
+    the plugin on every pull request and push to main. It publishes nothing yet: the Kaneo image that
+    carries Goals and Agents together moves here as the image family, by the DECISION on KAN-9.
+  gates:
+    test:
+      class: medium
+      timeout: 20
+      steps:
+      - checkout
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Type check
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Format
+        run: npm run format:check
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
 katha:
   family: service
   gates:
