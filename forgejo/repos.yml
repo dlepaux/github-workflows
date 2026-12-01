@@ -904,8 +904,8 @@ hermes-image:
 kaneo-plugin-goals:
   family: image
   note: |-
-    Kaneo with the Goals plugin baked into /kaneo (homelab HL-1154). test type-checks and tests the plugin;
-    image builds it into the pinned upstream Kaneo image, runs Kaneo's own `kaneo plugin check` against
+    Kaneo with the Goals plugin baked into /kaneo (homelab HL-1154). test type-checks, lints, checks the
+    formatting of and tests the plugin; image builds it into the pinned upstream Kaneo image, runs Kaneo's own `kaneo plugin check` against
     it, and on main pushes it as <kaneo version>-<sha7>. srv-apps' compose pins that tag; nothing deploys
     from here.
   gates:
@@ -918,6 +918,10 @@ kaneo-plugin-goals:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Type check
         run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Format
+        run: npm run format:check
       - name: Test
         run: npm test
   image_timeout: 30
