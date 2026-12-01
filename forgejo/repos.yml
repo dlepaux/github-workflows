@@ -902,11 +902,13 @@ hermes-image:
   # Publishes to the forge registry (HL-843): GitHub and GHCR are leaving (HL-508).
   registry: forge
 kaneo-plugin-agents:
-  family: verify
+  family: image
   note: |-
-    The Agents plugin for Kaneo (KAN-9): type-checks, lints, checks the formatting of, tests and builds
-    the plugin on every pull request and push to main. It publishes nothing yet: the Kaneo image that
-    carries Goals and Agents together moves here as the image family, by the DECISION on KAN-9.
+    Kaneo with the Goals and Agents plugins in /kaneo, the image kaneo.lepaux.com runs (DECISION on
+    KAN-9, KAN-15). test type-checks, lints, checks the formatting of, tests and builds the Agents
+    plugin; image builds the pinned upstream Kaneo with Goals from npm and Agents from source, runs
+    Kaneo's own `kaneo plugin check` against it on pull requests too, and on main pushes it as
+    <kaneo version>-<sha7>. srv-apps' compose pins that tag; nothing deploys from here.
   gates:
     test:
       class: medium
@@ -925,6 +927,10 @@ kaneo-plugin-agents:
         run: npm test
       - name: Build
         run: npm run build
+  image_timeout: 30
+  image_on_pull_request: true
+  # Publishes to the forge registry (HL-843): the repo is private, as its image is.
+  registry: forge
 katha:
   family: service
   gates:
