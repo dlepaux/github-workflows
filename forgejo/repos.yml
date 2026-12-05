@@ -776,6 +776,58 @@ shelfwright:
   image_timeout: 45
   # Publishes to the forge registry (HL-843): GitHub and GHCR are leaving (HL-508).
   registry: forge
+jidoka:
+  family: image
+  note: |-
+    quality is the gate Jidoka's hand-written ci.yml held, step for step, with 40 minutes where it ran 24. Every push to main builds the
+    arm64 server image, publishes sha-<commit> then :latest, and asks srv-apps to deploy it; the deploy
+    guard checks the new image and puts the last one back when it is not healthy (HL-1204). No release
+    commit: Jidoka's main takes pushes only through its approved merges, so nothing here pushes to it.
+  gates:
+    quality:
+      class: heavy
+      timeout: 40
+      steps:
+      - name: Point at the runner's toolchain
+        run: |
+          {
+            echo "PATH=/home/runner-ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+            echo "RUSTUP_HOME=/home/runner-ci/.rustup"
+          } >> "$GITHUB_ENV"
+      - checkout
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      # A library that builds only beside its tests is caught here: the tests' own dependencies can
+      # lend it a feature it never named.
+      - name: Each crate alone
+        run: |
+          set -eu
+          for crate in crates/*/; do cargo check --locked -p "$(basename "$crate")"; done
+      - name: Test
+        run: cargo test --locked --no-fail-fast
+      # Jidoka's ruling 62: the gate plays seeds 1 to 300, and the faults found on 3 December sat past them.
+      - name: Wide sweep
+        run: cargo test --locked --profile sweep -p jidoka-core --test invariants -- --ignored
+      # Jidoka's ruling 193: the page's four checks, in Playwright's own Chromium against the real server.
+      # The packages and the browser come from the checks' lock; the host gives node 24 and the system
+      # libraries Chromium links to (what `playwright install-deps chromium` would add).
+      - name: The page in a browser
+        run: |
+          set -eu
+          npm ci --ignore-scripts --prefix crates/jidoka-server/tests/browser
+          (cd crates/jidoka-server/tests/browser && npx --no-install playwright install --only-shell chromium)
+          cargo test --locked -p jidoka-server --test browser -- --ignored --exact the_pages_four_checks_in_a_real_browser
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: Dependencies
+        run: cargo deny check
+  image_timeout: 45
+  deploy_url: https://apps.webhook.lepaux.com/deploy
+  registry: forge
 chat-model:
   family: service
   gates:
