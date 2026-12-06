@@ -50,8 +50,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SEMANTIC_RELEASE = "node /usr/local/lib/ci-toolchain/semantic-release/forge-release.mjs"
 BUILD_IMAGE = ".forgejo/build-image.sh"
 # large is a heavy job on the bigger reservation (docs/ci-capacity.md in homelab): arm64 only, and only
-# for a repo measured past lean's, as its own label is what routes it to that Nomad job.
-CLASSES = ("heavy", "medium", "large")
+# for a repo measured past lean's, as its own label is what routes it to that Nomad job. sized is a heavy
+# job that keeps a Pi 5's cores to itself (about 3.4 of 4, HL-1066): arm64 only, one per runner, and
+# srv-core refuses it, so two of them never share three CI cores (HL-1225).
+CLASSES = ("heavy", "medium", "large", "sized")
 GATE_REQUIRED = {"class", "timeout", "steps"}
 GATE_KEYS = GATE_REQUIRED | {"env"}
 FAMILY_KEYS = {

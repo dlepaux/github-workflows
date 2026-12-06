@@ -636,6 +636,14 @@ for name, mutate, word in [
     mutate(next(iter(entry["gates"].values())))
     refuses(name, service, entry, word)
 
+# HL-1225: a gate's class is its label, which is all that routes it to its Nomad job.
+for job_class in ("heavy", "medium", "large", "sized"):
+    entry = copy.deepcopy(table[service])
+    gate_id, gate = next(iter(entry["gates"].items()))
+    gate["class"] = job_class
+    job = rr.gate_job(service, gate_id, gate)
+    check(f"a {job_class} gate runs on ci-{job_class}", job["runs-on"] == ["self-hosted", "arm64", f"ci-{job_class}"])
+
 # HL-798: a service ships as SERVICE_FILES, the model above split by trigger. The split must run the
 # same jobs as the model on every run, and leave no job holding a runner to skip itself on an event
 # its file already rules out. Forgejo 15.0.11's rule (services/actions/job_emitter.go): a job with
