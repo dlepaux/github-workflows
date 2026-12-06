@@ -374,10 +374,18 @@ def call(url, headers=None, method="GET", data=None):
         except urllib.error.HTTPError as e:
             if e.code < 500 or attempt == 2:
                 return e.code, e.headers, e.read()
-        except urllib.error.URLError as e:
+        except OSError as e:  # URLError, a timeout mid-read, a reset connection
             if attempt == 2:
-                fail(f"{url} is unreachable: {e.reason}")
+                fail(f"{url} is unreachable: {getattr(e, 'reason', e)}")
         time.sleep(10)
+
+
+def forge_api(path):
+    """GET this repo's `path` from the forge's API with the run's own token, which never reaches argv."""
+    if not os.environ.get("RUN_TOKEN"):
+        fail("RUN_TOKEN is empty: the step's env must carry github.token")
+    url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
+    return call(url, {"Authorization": f"token {os.environ['RUN_TOKEN']}"})
 
 
 def branch_head():
@@ -386,19 +394,40 @@ def branch_head():
     branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
     if not re.fullmatch(r"[A-Za-z0-9._-]+", branch):
         fail(f"the run's ref {ref!r} names no branch")
-    if not os.environ.get("RUN_TOKEN"):
-        fail("RUN_TOKEN is empty: the step's env must carry github.token")
-    url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/branches/{branch}"
-    status, _, body = call(url, {"Authorization": f"token {os.environ['RUN_TOKEN']}"})
+    status, _, body = forge_api(f"branches/{branch}")
     if status != 200:
         fail(f"the forge did not tell {branch}'s head (HTTP {status}), so nothing moves")
     head = json.loads(body).get("commit", {}).get("id", "")
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         fail(f"the forge's answer for {branch} names no commit: {head!r}")
     return head
+
+
+SKIP_CI = ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]")
+
+
+def at_head():
+    """(still the newest run, the head). The head may be past the run's commit only by commits that start
+    no run of their own, such as the release commit `chore(release): … [skip ci]` this run pushed."""
+    sha, head = os.environ["GITHUB_SHA"], branch_head()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        fail(f"GITHUB_SHA {sha!r} is no commit")
+    if head == sha:
+        return True, head
+    status, _, body = forge_api(f"compare/{sha}...{head}")
+    if status != 200:
+        fail(f"the forge did not compare {sha[:7]} with the head {head[:7]} (HTTP {status}), so nothing moves")
+    parent = sha
+    for commit in (json.loads(body).get("commits") or [])[:20]:
+        parents = [p.get("sha") for p in commit.get("parents") or []]
+        message = commit.get("commit", {}).get("message", "")
+        if parents != [parent] or not any(mark in message for mark in SKIP_CI):
+            return False, head
+        parent = commit.get("sha")
+    return parent == head, head
 '''
-# Exit 0: the run's commit is its branch's head. 10: the branch moved on. Anything else: no answer.
-HEAD_GUARD_PY = FORGE_API_PY + 'sys.exit(0 if branch_head() == os.environ["GITHUB_SHA"] else 10)\n'
+# Exit 0: the run is still its branch's newest. 10: the branch moved on. Anything else: no answer.
+HEAD_GUARD_PY = FORGE_API_PY + 'sys.exit(0 if at_head()[0] else 10)\n'
 # :latest becomes the ref the build named (REF, from its `latest=` output), by a copy of that ref's
 # manifest made in the registry: the bytes the build pushed, so the digest under :latest is the one it
 # tested, list or single image alike, on GHCR and the forge both (where `imagetools create` fails).
@@ -421,8 +450,10 @@ def registry_auth(registry, name):
     status, headers, _ = call(f"https://{registry}/v2/")
     challenge = headers.get("WWW-Authenticate", "") if status == 401 else ""
     params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
-    if not challenge.lower().startswith("bearer ") or not params.get("realm", "").startswith("https://"):
-        fail(f"{registry} answered /v2/ with HTTP {status} and no bearer challenge")
+    realm = urllib.parse.urlsplit(params.get("realm", ""))
+    # The Basic credential goes only to the registry's own host, at a realm with no query of its own.
+    if not challenge.lower().startswith("bearer ") or realm.scheme != "https" or realm.hostname != registry or realm.query:
+        fail(f"{registry} answered /v2/ with HTTP {status} and no bearer challenge of its own")
     query = urllib.parse.urlencode({"service": params.get("service", ""), "scope": f"repository:{name}:pull,push"})
     basic = base64.b64encode(f"{user}:{secret}".encode()).decode()
     status, _, body = call(f"{params['realm']}?{query}", {"Authorization": f"Basic {basic}"})
@@ -430,6 +461,16 @@ def registry_auth(registry, name):
     if not token:
         fail(f"{registry} refused the push credential (HTTP {status})")
     return {"Authorization": f"Bearer {token}"}
+
+
+def newest_release():
+    """The highest vX.Y.Z tag on the forge, from git's refs (unpaginated), with the run's own token."""
+    status, _, body = forge_api("git/refs/tags/v")
+    if status != 200:
+        fail(f"the forge did not list the release tags (HTTP {status}), so nothing moves")
+    refs = json.loads(body)
+    found = [re.fullmatch(r"refs/tags/v(\d+)\.(\d+)\.(\d+)", r.get("ref", "")) for r in (refs if isinstance(refs, list) else [refs])]
+    return max((tuple(int(g) for g in m.groups()) for m in found if m), default=None)
 
 
 def move(ref):
@@ -454,8 +495,8 @@ def move(ref):
 
 def main():
     ref, image, guard = os.environ.get("REF", ""), os.environ["IMAGE"], os.environ["GUARD"]
-    if guard not in ("true", "false"):
-        fail(f"GUARD is {guard!r}, not true or false")
+    if guard not in ("true", "release"):
+        fail(f"GUARD is {guard!r}, not true or release")
     # A build that may run without publishing (the image family's pull request) passes its PUBLISH.
     if os.environ.get("PUBLISH", "true") != "true":
         print("This run publishes nothing, so :latest stays")
@@ -469,9 +510,22 @@ def main():
     if not found or found.group(2) == "latest":
         fail(f"{ref!r} is no pushed tag of {image} or its -suffixed images")
     if guard == "true":
-        head, sha = branch_head(), os.environ["GITHUB_SHA"]
-        if head != sha:
+        newest, head = at_head()
+        sha = os.environ["GITHUB_SHA"]
+        if not newest:
             print(f"::notice::The branch moved on to {head[:7]}, so :latest stays for its run to move, not {sha[:7]}")
+            return moved(False)
+    else:
+        # A release's order is its version's: semantic-release tags in git order, so a newer tag means a
+        # newer release whose own run moves :latest, however the two builds' times fall.
+        version = os.environ.get("VERSION", "")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            fail(f"VERSION is {version!r}, not the release's X.Y.Z")
+        newest, own = newest_release(), tuple(int(p) for p in version.split("."))
+        if newest is None or newest < own:
+            fail(f"v{version} is not among the forge's release tags (newest: {newest})")
+        if newest != own:
+            print(f"::notice::v{'.'.join(map(str, newest))} is released, so :latest stays for its run, not v{version}")
             return moved(False)
     move(ref)
     moved(True)
@@ -509,9 +563,15 @@ def with_no_cancel(workflow):
     return out
 
 
+def release_guard(entry):
+    """A release's move. Where every push builds, the newer commit's run builds too, so the head decides;
+    elsewhere a later push may build nothing, and the newest release tag decides."""
+    return "true" if entry.get("image_on_every_push") else "release"
+
+
 def move_latest_step(repo, entry, from_step, guard, require, credential, publish=None):
     """Moves :latest to the ref the step `from_step` named, as MOVE_LATEST_PY says. `guard` is 'true' where
-    the run's commit must still be the head ('false' on a release, whose order git keeps), or an
+    the run's commit must still be the head, 'release' where its version must be the newest release, or an
     expression that evaluates to one; `credential` is the push step's own, so it is read exactly where that is."""
     image = f"ghcr.io/dlepaux/{repo}" if registry_of(entry) == "ghcr" else f"{FORGE_REGISTRY}/dlepaux/{repo}"
     return {
@@ -521,6 +581,7 @@ def move_latest_step(repo, entry, from_step, guard, require, credential, publish
             "REF": f"${{{{ steps.{from_step}.outputs.latest }}}}",
             "IMAGE": image,
             "GUARD": guard,
+            **({"VERSION": "${{ needs.release.outputs.version }}"} if guard != "true" else {}),
             "REQUIRE": "true" if require else "false",
             "RUN_TOKEN": "${{ github.token }}",
             **({"PUBLISH": publish} if publish else {}),
@@ -904,8 +965,7 @@ def multi_arch_jobs(job_id, repo, entry, guard, checkout, version):
         "outputs": LATEST_OUTPUT,
         "steps": [
             {"name": "Merge into one manifest", "id": "merge", "env": merge_env, "run": merge_script},
-            # A release's order is git's (semantic-release skips behind the remote); a rebuild's is the head's.
-            move_latest_step(repo, entry, "merge", "false" if version else "true", True, credential_of(env)),
+            move_latest_step(repo, entry, "merge", release_guard(entry) if version else "true", True, credential_of(env)),
         ],
     }
     return {**legs, job_id: merge}
@@ -1031,7 +1091,7 @@ def service_publishers(repo, entry, gates, events):
             "runs-on": runs_on("heavy", image_arch),
             "timeout-minutes": timeout,
             "outputs": LATEST_OUTPUT,
-            "steps": [tag_checkout(), build, move_latest_step(repo, entry, "build", "false", True, credential_of(build["env"]))],
+            "steps": [tag_checkout(), build, move_latest_step(repo, entry, "build", release_guard(entry), True, credential_of(build["env"]))],
         }
     if rebuilds:
         build = build_step(repo, entry, version=False)
@@ -1054,8 +1114,9 @@ def service_deploy(entry, jobs, deploy_step_run):
     # A rebuild that found its branch moved on left :latest alone, and the newer run deploys (HL-1221).
     rebuilt = "needs.rebuild.outputs.latest == 'true'"
     if builders == ["docker"]:
-        # A release always moves :latest, so the default rule (every need green) is the whole condition,
-        # and the server skips the job past a skipped build without a runner.
+        # A release a newer one overtook leaves :latest to it, and this deploy then redeploys the newest
+        # :latest, which is harmless. Gating it would take a runner on every push to evaluate (HL-798),
+        # so the default rule (every need green) stays the whole condition.
         return {**deploy, "needs": "docker"}
     if builders == ["rebuild"]:
         return {**deploy, "needs": "rebuild", "if": rebuilt}
@@ -1134,13 +1195,14 @@ def image_workflow(repo, entry, deploy_step_run):
     else:
         publishes = FORGE_PUBLISHES
         env = {"PUBLISH": f"${{{{ {publishes} }}}}", **push_env(repo, entry)}
-    # An image whose script names none for :latest (a versioned tag alone: hermes-image) moves nothing.
     job.update({
         "runs-on": runs_on("heavy"),
         "timeout-minutes": entry["image_timeout"],
         "outputs": LATEST_OUTPUT,
         "steps": [CHECKOUT, {"name": "Build, and publish from main", "id": "build", "env": env, "run": BUILD_IMAGE},
-                  move_latest_step(repo, entry, "build", "true", False, credential_of(env), env["PUBLISH"])],
+                  # A script may name no ref (a versioned tag alone: hermes-image), unless a deploy follows it,
+                  # which must then fail loudly, not wait forever on a move that never comes.
+                  move_latest_step(repo, entry, "build", "true", "deploy_url" in entry, credential_of(env), env["PUBLISH"])],
     })
     jobs = {**gates, "image": job, **side_image_jobs(repo, entry, gates, publishes, env)}
     if "deploy_url" in entry:
@@ -1222,8 +1284,9 @@ def images_workflow(repo, entry, deploy_step_run):
                 {**CHECKOUT, "if": f"{version} == ''"},
                 {**tag_checkout(), "if": f"{version} != ''"},
                 build,
-                # A release's order is git's; a dispatch builds main's commit, which must still be the head.
-                move_latest_step(repo, entry, "build", f"${{{{ {version} == '' }}}}", True, credential_of(build["env"])),
+                # A release's order is its version's; a dispatch builds main's commit, which must still be the head.
+                move_latest_step(repo, entry, "build", f"${{{{ {version} != '' && 'release' || 'true' }}}}", True,
+                                 credential_of(build["env"])),
             ],
         }
     deploy = {

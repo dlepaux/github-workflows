@@ -1310,8 +1310,11 @@ LIST_TYPE = "application/vnd.oci.image.index.v1+json"
 
 
 class FakeRemote:
-    def __init__(self, head=HEAD, branch_status=200, secret="the-token", serves_other=False):
+    def __init__(self, head=HEAD, branch_status=200, secret="the-token", serves_other=False,
+                 tags=("1.2.2", "1.2.3"), past=(), compare_status=200):
         self.head, self.branch_status, self.secret, self.serves_other = head, branch_status, secret, serves_other
+        # `past`: the commits from HEAD to the branch's head, oldest first, as (sha, first parent, message).
+        self.tags, self.past, self.compare_status = tags, past, compare_status
         self.manifests = {("dlepaux/x", "sha-aaaaaaa"): (LIST_TYPE, LIST)}
         self.requests = []
 
@@ -1335,6 +1338,16 @@ class FakeRemote:
     def urlopen(self, request, timeout=None):
         url, method, headers = request.full_url, request.get_method(), {k.lower(): v for k, v in request.header_items()}
         self.requests.append((method, url, headers))
+        if url == "https://forge.test/api/v1/repos/dlepaux/x/git/refs/tags/v":
+            if headers.get("authorization") != "token run-token" or self.branch_status != 200:
+                return self.answer(self.branch_status if self.branch_status != 200 else 401)
+            refs = [{"ref": f"refs/tags/v{t}"} for t in self.tags] + [{"ref": "refs/tags/v2-rc"}]
+            return self.answer(200, _json.dumps(refs).encode())
+        if url == f"https://forge.test/api/v1/repos/dlepaux/x/compare/{HEAD}...{self.head}":
+            if headers.get("authorization") != "token run-token" or self.compare_status != 200:
+                return self.answer(self.compare_status if self.compare_status != 200 else 401)
+            commits = [{"sha": c, "parents": [{"sha": p}], "commit": {"message": m}} for c, p, m in self.past]
+            return self.answer(200, _json.dumps({"total_commits": len(commits), "commits": commits}).encode())
         if url.startswith("https://forge.test/api/v1/repos/dlepaux/x/branches/"):
             if headers.get("authorization") != "token run-token" or self.branch_status != 200:
                 return self.answer(self.branch_status if self.branch_status != 200 else 401)
@@ -1401,8 +1414,13 @@ def puts(requests):
 
 latest = ("dlepaux/x", "latest")
 for name, remote, env in (("a guarded run at the head", FakeRemote(), {}),
-                          ("a release, unguarded, behind the head", FakeRemote(head="b" * 40), {"GUARD": "false"}),
-                          ("a schedule on its bare ref", FakeRemote(), {"GITHUB_REF": "main"})):
+                          ("the newest release, behind the head", FakeRemote(head="b" * 40),
+                           {"GUARD": "release", "VERSION": "1.2.3"}),
+                          ("the newest release by number, not by string", FakeRemote(tags=("1.9.0", "1.10.0")),
+                           {"GUARD": "release", "VERSION": "1.10.0"}),
+                          ("a schedule on its bare ref", FakeRemote(), {"GITHUB_REF": "main"}),
+                          ("a run whose head is past it only by its release commit",
+                           FakeRemote(head="c" * 40, past=(("c" * 40, HEAD, "chore(release): 1.2.3 [skip ci]"),)), {})):
     code, said, _, requests = run_py(MOVE, remote, **env)
     check(f"move: {name} moves :latest to the ref's own bytes",
           code == 0 and said == "moved=true\n" and remote.manifests.get(latest) == (LIST_TYPE, LIST))
@@ -1410,12 +1428,28 @@ for name, remote, env in (("a guarded run at the head", FakeRemote(), {}),
 remote = FakeRemote(head="b" * 40)
 code, said, _, requests = run_py(MOVE, remote)
 check("move: a guarded run whose branch moved on leaves :latest alone", code == 0 and said == "moved=false\n" and puts(requests) == [])
+for name, past in (
+    ("a commit that starts a run", (("c" * 40, HEAD, "fix: a newer change"),)),
+    ("a skipped commit off another line", (("c" * 40, "d" * 40, "chore(release): 1.2.3 [skip ci]"),)),
+    ("a skipped commit, then one that starts a run",
+     (("c" * 40, HEAD, "chore(release): 1.2.3 [skip ci]"), ("e" * 40, "c" * 40, "fix: newer"))),
+):
+    code, said, _, requests = run_py(MOVE, FakeRemote(head=past[-1][0], past=past))
+    check(f"move: a run whose head is past it by {name} leaves :latest alone",
+          code == 0 and said == "moved=false\n" and puts(requests) == [])
+code, said, _, requests = run_py(MOVE, FakeRemote(tags=("1.2.3", "1.3.0")), GUARD="release", VERSION="1.2.3")
+check("move: a release a newer one overtook leaves :latest alone", code == 0 and said == "moved=false\n" and puts(requests) == [])
 for name, env, remote, word in (
     ("an empty REF a build must name", {"REF": ""}, FakeRemote(), "named no image"),
     ("REF is :latest itself", {"REF": "forgejo.lepaux.com/dlepaux/x:latest"}, FakeRemote(), "no pushed tag"),
     ("REF is another image", {"REF": "forgejo.lepaux.com/dlepaux/y:sha-aaaaaaa"}, FakeRemote(), "no pushed tag"),
-    ("a GUARD that is neither", {"GUARD": ""}, FakeRemote(), "GUARD"),
+    ("a GUARD that is neither", {"GUARD": "false"}, FakeRemote(), "GUARD"),
+    ("a release with no version", {"GUARD": "release", "VERSION": ""}, FakeRemote(), "VERSION"),
+    ("a release the forge has no tag of", {"GUARD": "release", "VERSION": "1.2.4"}, FakeRemote(), "not among"),
+    ("a release whose tags are not told", {"GUARD": "release", "VERSION": "1.2.3"}, FakeRemote(branch_status=404),
+     "did not list"),
     ("a branch the forge does not tell", {}, FakeRemote(branch_status=404), "did not tell"),
+    ("a head the forge does not compare", {}, FakeRemote(head="c" * 40, compare_status=404), "did not compare"),
     ("no run token", {"RUN_TOKEN": ""}, FakeRemote(), "RUN_TOKEN is empty"),
     ("an empty push token", {"FORGE_REGISTRY_TOKEN": ""}, FakeRemote(), "credential"),
     ("a refused push token", {}, FakeRemote(secret="another"), "refused the push credential"),
@@ -1432,6 +1466,8 @@ check("move: a run that publishes nothing asks nothing of anyone", code == 0 and
 GUARD = rr.HEAD_GUARD_PY
 for name, remote, env, want in (("at the head", FakeRemote(), {}, 0), ("moved on", FakeRemote(head="b" * 40), {}, 10),
                                 ("unanswered", FakeRemote(branch_status=500), {}, 1),
+                                ("past only by its release commit",
+                                 FakeRemote(head="c" * 40, past=(("c" * 40, HEAD, "chore(release): 1.2.3 [skip ci]"),)), {}, 0),
                                 ("on a tag's ref", FakeRemote(), {"GITHUB_REF": "refs/tags/v1.0.0"}, 1)):
     code, _, _, requests = run_py(GUARD, remote, **env)
     check(f"head guard: a run {name} exits {want}", code == want)
@@ -1447,6 +1483,47 @@ for name, script, faults in (
     ("defaults a variable", 'TAG="${TAG:-latest}"\n', 0),
 ):
     check(f"latest_faults: a script that {name} has {faults} fault", len(rr.latest_faults(script)) == faults)
+
+# Which guard each move carries: a release's version decides where a later push may build nothing,
+# the head where every push builds; an image job that a deploy follows must name its ref.
+for repo, entry in table.items():
+    wf = yaml.safe_load(rr.render_repo(repo, entry, DEPLOY)) if entry["family"] in ("service", "image", "images") else None
+    for job_id, job in (wf or {}).get("jobs", {}).items():
+        move = next((st for st in job.get("steps", []) if st.get("name") == "Move latest"), None)
+        if move is None:
+            continue
+        env = move["env"]
+        if entry["family"] == "images":
+            want = "${{ needs.release.outputs.version != '' && 'release' || 'true' }}"
+        elif job_id == "docker":
+            want = "true" if entry.get("image_on_every_push") else "release"
+        else:
+            want = "true"
+        check(f"{repo}/{job_id}: the move's guard is {want}", env["GUARD"] == want)
+        check(f"{repo}/{job_id}: a release guard reads the release's version",
+              (env.get("VERSION") == "${{ needs.release.outputs.version }}") is (want != "true"))
+        if job_id == "image":
+            check(f"{repo}/image: a ref is required exactly where a deploy follows",
+                  env["REQUIRE"] == ("true" if "deploy_url" in entry else "false"))
+
+# The publish step's wrapper around the head guard, with python3, tar and ssh stubbed: 0 uploads, 10
+# publishes nothing and passes, anything else fails before any upload.
+with tempfile.TemporaryDirectory() as stub_dir:
+    for tool, body in (("python3", 'cat > /dev/null; exit "$GUARD_RC"'), ("tar", 'echo tar >> "$CALLS"'),
+                       ("ssh", 'cat > /dev/null; echo ssh >> "$CALLS"')):
+        with open(f"{stub_dir}/{tool}", "w") as f:
+            f.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(f"{stub_dir}/{tool}", 0o755)
+    publish_run = rr.publish_step("dist")["run"]
+    for guard_rc, rc_want, out_want, uploads in (("0", 0, "published=true\n", True), ("10", 0, "published=false\n", False),
+                                                 ("1", 1, "", False), ("2", 1, "", False)):
+        out, calls = f"{stub_dir}/out-{guard_rc}", f"{stub_dir}/calls-{guard_rc}"
+        open(out, "w").close()
+        done = subprocess.run(["bash", "-c", publish_run], capture_output=True, text=True, env={
+            "PATH": f"{stub_dir}:/usr/bin:/bin", "GUARD_RC": guard_rc, "GITHUB_OUTPUT": out, "CALLS": calls,
+            "DEPLOY_KEY": "k", "KNOWN_HOSTS": "h"})
+        check(f"publish: a head guard exiting {guard_rc} ends the step {rc_want}, {out_want.strip() or 'publishing nothing'}",
+              done.returncode == rc_want and open(out).read() == out_want and os.path.exists(calls) is uploads)
 
 # A rebuild that found its branch moved on is green but deploys nothing: the newer run deploys.
 stale_repo = next(r for r, e in table.items() if e.get("deploy_rebuild") and not e.get("multi_arch"))
