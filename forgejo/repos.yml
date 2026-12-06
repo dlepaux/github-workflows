@@ -826,6 +826,15 @@ jidoka:
       - name: Dependencies
         run: cargo deny check
   image_timeout: 45
+  # The executor's sandbox images (JID-61), built beside the server's on every push to main and not on a
+  # pull request: build-image.sh sandbox publishes $IMAGE-sbx-runner, -sbx-runner-ca (jidoka.lab's CA
+  # built in, from the repo variable homelab sets) and -sbx-proxy at sha-<commit>. The deploy does not
+  # wait on them, as srv-apps runs none of them.
+  side_images:
+    sandbox:
+      timeout: 45
+      env:
+        JIDOKA_LAB_CA_PEM: ${{ vars.JIDOKA_LAB_CA_PEM }}
   deploy_url: https://apps.webhook.lepaux.com/deploy
   registry: forge
 chat-model:

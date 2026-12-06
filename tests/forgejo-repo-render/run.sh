@@ -157,8 +157,8 @@ for repo, wf in rendered.items():
                 **({job_id: None} if table[repo].get("multi_arch") and job_id in ("docker", "rebuild") else {}),
             }
             check(f"{repo}/{job_id}: guard pinned", job.get("if") == pinned.get(plain(job_id), PUBLISHERS[plain(job_id)]))
-        elif table[repo]["family"] == "image" and job_id == "image":
-            continue  # Its own cases are below: this job publishes, behind its gates.
+        elif table[repo]["family"] == "image" and job_id in ("image", *table[repo].get("side_images", {})):
+            continue  # Their own cases are below: these jobs publish, behind the gates.
         elif table[repo]["family"] != "pages":
             # A gate runs on the pull request, so only the read-only install token may reach it.
             names = set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(job)))
@@ -267,6 +267,47 @@ def image_family_checks(repo, entry, wf):
 for repo, wf in rendered.items():
     if table[repo]["family"] == "image":
         image_family_checks(repo, table[repo], wf)
+
+
+# A side image (JID-61) publishes past every gate, on main only, exactly as the main image's PUBLISH
+# says, and the deploy does not wait on it: srv-apps runs none of them.
+def side_image_checks(repo, entry, wf):
+    jobs = wf["jobs"]
+    image_env = jobs["image"]["steps"][-1]["env"]
+    for name, side in entry.get("side_images", {}).items():
+        job = jobs[name]
+        needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
+        step = job["steps"][-1]
+        check(f"{repo}/{name}: needs every gate", set(needs) == set(entry["gates"]))
+        check(f"{repo}/{name}: runs only where the image publishes", "${{ " + job["if"] + " }}" == image_env["PUBLISH"])
+        check(f"{repo}/{name}: never on a pull request", "pull_request" not in job["if"])
+        check(f"{repo}/{name}: the script is told which images", step["run"] == f"{rr.BUILD_IMAGE} {name}")
+        check(f"{repo}/{name}: the push env is the image's, plus its own vars",
+              step["env"] == {**image_env, **side.get("env", {})})
+        check(f"{repo}/{name}: one checkout of the pushed commit",
+              len(checkouts(job)) == 1 and job["steps"][0]["env"]["SHA"] == "${{ github.sha }}")
+        check(f"{repo}/{name}: the deploy does not wait on it", name not in str(jobs.get("deploy", {}).get("needs", "")))
+
+
+sided = [r for r, e in table.items() if e.get("side_images")]
+check("some repo declares side images", bool(sided))
+for repo in sided:
+    side_image_checks(repo, table[repo], rendered[repo])
+if sided:
+    side = sided[0]
+    with_side = lambda images: {**table[side], "side_images": images}
+    refuses("a side image named like the images family's", side, with_side({"sbx-image": {"timeout": 9}}), "without -image")
+    refuses("a side image named like a gate", side, with_side({next(iter(table[side]["gates"])): {"timeout": 9}}), "of its own")
+    refuses("a side image named image", side, with_side({"image": {"timeout": 9}}), "of its own")
+    refuses("a side image named deploy", side, with_side({"deploy": {"timeout": 9}}), "of its own")
+    refuses("a side image with no timeout", side, with_side({"sbx": {}}), "missing")
+    refuses("a side image key the render does not carry", side, with_side({"sbx": {"timeout": 9, "arch": "x64"}}), "does not carry")
+    refuses("a side image env from a secret", side, with_side({"sbx": {"timeout": 9, "env": {"X": "${{ secrets.X }}"}}}), "repo variable")
+    refuses("a side image env set literally", side, with_side({"sbx": {"timeout": 9, "env": {"X": "1"}}}), "repo variable")
+    refuses("a side image env over the push env", side,
+            with_side({"sbx": {"timeout": 9, "env": {"IMAGE": "${{ vars.IMAGE }}"}}}), "repo variable")
+    refuses("side images as a list", side, with_side([{"sbx": {"timeout": 9}}]), "mapping")
+    refuses("side images on the images family", "dinle", {**table["dinle"], "side_images": {"sbx": {"timeout": 9}}}, "does not carry")
 
 
 # The images family: nothing builds on a pull request or a push without a release, and the deploy
@@ -835,7 +876,8 @@ for (repo, events), text in forge_renders.items():
             allowed = [line for line in named if re.fullmatch(r': "\$\{' + name + r':\?[^}$`]*\}"', line) or line == stdin_login]
             check(f"{where}/{job_id}: {name} is in no argv or log", named == allowed and (script_call(body) or len(named) == 2))
         check(f"{where}: every {'/'.join(holders)} job holds {name}, and no other job",
-              {j for j, _ in steps} == {j for j in wf["jobs"] if plain(j) in holders})
+              {j for j, _ in steps} == {j for j in wf["jobs"] if plain(j) in holders
+                                                  or ("image" in holders and j in table[repo].get("side_images", {}))})
         check(f"{where}: no job holds {name} outside its steps",
               all(name not in yaml.safe_dump({k: v for k, v in job.items() if k != "steps"}) for job in wf["jobs"].values()))
     family_checks = {"image": image_family_checks, "images": images_family_checks}.get(table[repo]["family"])

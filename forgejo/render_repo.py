@@ -57,7 +57,8 @@ FAMILY_KEYS = {
     "service": {"family", "gates", "image_timeout", "image_env", "deploy_url", "multi_arch", "image_smoke", "site",
                 "image_arch", "image_on_every_push", "deploy_rebuild", "registry", "release_push"},
     "package": {"family", "gates", "release_install", "release_install_env", "release_env", "release_push"},
-    "image": {"family", "gates", "note", "image_timeout", "image_on_pull_request", "deploy_url", "registry"},
+    "image": {"family", "gates", "note", "image_timeout", "image_on_pull_request", "deploy_url", "registry",
+              "side_images"},
     "images": {"family", "gates", "note", "images", "deploy_url", "registry", "release_push"},
     "tag-release": {"family", "gates", "note", "release_script", "release_timeout"},
     "lint": {"family", "sources_lock_trigger"},
@@ -924,7 +925,7 @@ def image_workflow(repo, entry, deploy_step_run):
         "timeout-minutes": entry["image_timeout"],
         "steps": [CHECKOUT, {"name": "Build, and publish from main", "env": env, "run": BUILD_IMAGE}],
     })
-    jobs = {**gates, "image": job}
+    jobs = {**gates, "image": job, **side_image_jobs(repo, entry, gates, publishes, env)}
     if "deploy_url" in entry:
         # The same condition as PUBLISH: what the image job did not publish must not be deployed.
         jobs["deploy"] = {
@@ -934,6 +935,43 @@ def image_workflow(repo, entry, deploy_step_run):
         }
     workflow = {"name": "CI", "on": GATED_TRIGGERS, "defaults": RUN_DEFAULTS, "jobs": jobs}
     return workflow, note_comment(entry["note"])
+
+
+# A side image's job name, and the only env it may add: a repo variable, never a secret, since the push
+# token is the one secret its step holds. `-image` is the images family's suffix, whose jobs build tags.
+SIDE_IMAGE_NAME = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
+SIDE_IMAGE_ENV = re.compile(r"^\$\{\{ vars\.[A-Z][A-Z0-9_]* \}\}$")
+
+
+def side_image_jobs(repo, entry, gates, publishes, push_step_env):
+    """Images built beside the main one (JID-61's sandbox), each a job past every gate, on main only,
+    which runs the repo's build script told its name. They publish what the server does not run, so the
+    deploy does not wait on them, and a pull request never builds them."""
+    side = entry.get("side_images", {})
+    if not isinstance(side, dict):
+        raise RenderError(f"{repo}: side_images must be a mapping of job name to its settings")
+    jobs = {}
+    for name, image in side.items():
+        checked_keys(f"{repo}/{name}", image, {"timeout", "env"}, {"timeout"})
+        if not SIDE_IMAGE_NAME.match(name) or name.endswith("-image") or name in set(gates) | {"image", "deploy"}:
+            raise RenderError(f"{repo}: side image {name!r} needs a job name of its own, without -image")
+        env = image.get("env", {})
+        if not isinstance(env, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and SIDE_IMAGE_ENV.match(v) and k not in push_step_env
+                for k, v in env.items()):
+            raise RenderError(f"{repo}/{name}: env takes only new names set from a repo variable (${{{{ vars.NAME }}}})")
+        jobs[name] = {
+            "needs": needing(list(gates)),
+            "if": publishes,
+            "runs-on": runs_on("heavy"),
+            "timeout-minutes": image["timeout"],
+            "steps": [CHECKOUT, {
+                "name": f"Build and publish the {name} images",
+                "env": {**push_step_env, **env},
+                "run": f"{BUILD_IMAGE} {name}",
+            }],
+        }
+    return jobs
 
 
 def images_workflow(repo, entry, deploy_step_run):
