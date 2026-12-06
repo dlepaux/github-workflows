@@ -353,8 +353,11 @@ FORGE_MERGE_LEGS = (
 # HL-1221: no run is cancelled, so two runs of one branch can overlap, and the older one's publish may
 # finish last. Whatever moves (:latest outside a release, a site) moves only while the run's commit is
 # still its branch's head, read from the forge just before the move: a newer push then has its own
-# gates and build ahead of it, so an older run that passes the check moves first. Every program reads
-# its secrets from its env, never argv, and reaches the network through `call`.
+# gates and build ahead of it, so an older run that passes the check moves first. It is check-then-act,
+# as no registry offers a compare-and-swap on a tag: it goes wrong only if a newer push's whole run (its
+# gates, build and move) fits between this check and this run's PUT, seconds against minutes, and the
+# next push's run puts :latest right again. Every program reads its secrets from its env, never argv,
+# and reaches the network through `call`.
 FORGE_API_PY = r'''
 import base64, hashlib, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
