@@ -1351,11 +1351,16 @@ class FakeRemote:
                 return self.answer(self.branch_status if self.branch_status != 200 else 401)
             refs = [{"ref": f"refs/tags/v{t}"} for t in self.tags] + [{"ref": "refs/tags/v2-rc"}]
             return self.answer(200, _json.dumps(refs).encode())
-        if url == f"https://forge.test/api/v1/repos/dlepaux/x/compare/{HEAD}...{self.head}":
+        if url.startswith("https://forge.test/api/v1/repos/dlepaux/x/compare/"):
+            return self.answer(404)  # Forgejo refuses the run's token here (HL-1221): the guard must not ask
+        if url == (f"https://forge.test/api/v1/repos/dlepaux/x/commits?sha={self.head}"
+                   "&limit=21&stat=false&verification=false&files=false"):
             if headers.get("authorization") != "token run-token" or self.compare_status != 200:
                 return self.answer(self.compare_status if self.compare_status != 200 else 401)
-            commits = [{"sha": c, "parents": [{"sha": p}], "commit": {"message": m}} for c, p, m in self.past]
-            return self.answer(200, _json.dumps({"total_commits": len(commits), "commits": commits}).encode())
+            # The head's history, newest first, as the forge lists it, down to and past HEAD.
+            commits = [{"sha": c, "parents": [{"sha": p}], "commit": {"message": m}} for c, p, m in reversed(self.past)]
+            commits.append({"sha": HEAD, "parents": [{"sha": "f" * 40}], "commit": {"message": "feat: x"}})
+            return self.answer(200, _json.dumps(commits).encode())
         if url.startswith("https://forge.test/api/v1/repos/dlepaux/x/branches/"):
             if headers.get("authorization") != "token run-token" or self.branch_status != 200:
                 return self.answer(self.branch_status if self.branch_status != 200 else 401)
@@ -1457,7 +1462,7 @@ for name, env, remote, word in (
     ("a release whose tags are not told", {"GUARD": "release", "VERSION": "1.2.3"}, FakeRemote(branch_status=404),
      "did not list"),
     ("a branch the forge does not tell", {}, FakeRemote(branch_status=404), "did not tell"),
-    ("a head the forge does not compare", {}, FakeRemote(head="c" * 40, compare_status=404), "did not compare"),
+    ("a head whose history the forge does not list", {}, FakeRemote(head="c" * 40, compare_status=404), "did not list the history"),
     ("no run token", {"RUN_TOKEN": ""}, FakeRemote(), "RUN_TOKEN is empty"),
     ("an empty push token", {"FORGE_REGISTRY_TOKEN": ""}, FakeRemote(), "credential"),
     ("a refused push token", {}, FakeRemote(secret="another"), "refused the push credential"),

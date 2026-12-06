@@ -419,17 +419,27 @@ def at_head():
         fail(f"GITHUB_SHA {sha!r} is no commit")
     if head == sha:
         return True, head
-    status, _, body = forge_api(f"compare/{sha}...{head}")
+    # The head's own history, not compare/: Forgejo answers compare 404 to the run's token, which reads
+    # code but not pull requests, while the commit list needs code only, like branches/ (HL-1221).
+    status, _, body = forge_api(f"commits?sha={head}&limit=21&stat=false&verification=false&files=false")
     if status != 200:
-        fail(f"the forge did not compare {sha[:7]} with the head {head[:7]} (HTTP {status}), so nothing moves")
-    parent = sha
-    for commit in (json.loads(body).get("commits") or [])[:20]:
+        fail(f"the forge did not list the history of the head {head[:7]} (HTTP {status}), so nothing moves")
+    commits = {c.get("sha"): c for c in json.loads(body) or [] if isinstance(c, dict)}
+    current = head
+    # Walk down from the head while each commit is a skip-ci one with a single parent; the window holds
+    # 20 such commits, and a run whose commit is not reached in it has been overtaken.
+    for _ in range(20):
+        commit = commits.get(current)
+        if commit is None:
+            return False, head
         parents = [p.get("sha") for p in commit.get("parents") or []]
         message = commit.get("commit", {}).get("message", "")
-        if parents != [parent] or not any(mark in message for mark in SKIP_CI):
+        if len(parents) != 1 or not any(mark in message for mark in SKIP_CI):
             return False, head
-        parent = commit.get("sha")
-    return parent == head, head
+        current = parents[0]
+        if current == sha:
+            return True, head
+    return False, head
 '''
 # Exit 0: the run is still its branch's newest. 10: the branch moved on. Anything else: no answer.
 HEAD_GUARD_PY = FORGE_API_PY + 'sys.exit(0 if at_head()[0] else 10)\n'
