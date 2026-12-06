@@ -795,6 +795,10 @@ jidoka:
             echo "RUSTUP_HOME=/home/runner-ci/.rustup"
           } >> "$GITHUB_ENV"
       - checkout
+      # build-image.sh's wiring, with a stand-in docker (JID-61): it builds nothing, so it runs on a pull
+      # request too, where the sandbox job never does.
+      - name: Build script
+        run: dev/image/build-script-check.sh
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
