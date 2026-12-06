@@ -42,6 +42,11 @@ def plain(job_id):
     return "docker" if job_id.endswith("-image") else re.sub(r"-(arm64|x64)$", "", job_id)
 
 
+def work(job):
+    """The step a job exists for: its last, past the move of :latest that follows a build (HL-1221)."""
+    return [s for s in job["steps"] if s.get("name") != "Move latest"][-1]
+
+
 def checkouts(job):
     return [s for s in job["steps"] if "git init" in (s.get("run") or "")]
 
@@ -89,13 +94,13 @@ for repo, wf in rendered.items():
             check(f"{repo}: each leg builds on its own hardware",
                   jobs[legs[0]]["runs-on"] == ["self-hosted", "arm64", "ci-heavy"]
                   and jobs[legs[1]]["runs-on"] == ["self-hosted", "x64", "ci-heavy"])
-            platforms = [jobs[l]["steps"][-1]["env"]["PLATFORM"] for l in legs]
+            platforms = [work(jobs[l])["env"]["PLATFORM"] for l in legs]
             check(f"{repo}: each leg asks for its own platform", platforms == ["linux/arm64", "linux/amd64"])
-            merge_env = jobs[job_id]["steps"][-1]["env"]
+            merge_env = work(jobs[job_id])["env"]
             check(f"{repo}: {job_id} merges each leg's digest",
                   all(merge_env[f"DIGEST_{a}"] == f"${{{{ needs.{job_id}-{a.lower()}.outputs.digest }}}}"
                       for a in ("ARM64", "X64")))
-        check(f"{repo}: a rebuild claims no version", all("VERSION" not in jobs[j]["steps"][-1]["env"]
+        check(f"{repo}: a rebuild claims no version", all("VERSION" not in work(jobs[j])["env"]
               for j in ("rebuild", "rebuild-arm64", "rebuild-x64")))
     elif "docker" in jobs:
         check(f"{repo}: the image waits for a release", jobs["docker"]["needs"] == "release"
@@ -126,7 +131,10 @@ EVERY_PUSH_REBUILD = (
     "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && "
     "needs.release.result == 'success' && needs.release.outputs.version == ''))"
 )
-DEPLOY_REBUILD = "always() && (needs.docker.result == 'success' || needs.rebuild.result == 'success')"
+# A rebuild deploys only what it moved :latest to: a run whose branch moved on leaves both to the newer
+# run (HL-1221).
+DEPLOY_REBUILD = ("always() && (needs.docker.result == 'success' || "
+                  "(needs.rebuild.result == 'success' && needs.rebuild.outputs.latest == 'true'))")
 LINT_ON = {
     "push": {"branches": ["main"], "paths": [
         "docker-compose*.yml",
@@ -135,6 +143,12 @@ LINT_ON = {
         ".forgejo/workflows/loopback-bindings-lint.yml",
     ]},
     "workflow_dispatch": {},
+}
+# The image job's PUBLISH condition, and :latest moved: a pull request's or a branch's build is never
+# deployed, nor one whose branch moved on before it published.
+IMAGE_DEPLOY = {
+    "ghcr": "(github.ref == 'refs/heads/main' && github.event_name != 'pull_request') && needs.image.outputs.latest == 'true'",
+    "forge": f"({rr.FORGE_PUBLISHES}) && needs.image.outputs.latest == 'true'",
 }
 for repo, wf in rendered.items():
     if table[repo]["family"] == "lint":
@@ -147,9 +161,7 @@ for repo, wf in rendered.items():
                 **({"rebuild": EVERY_PUSH_REBUILD} if table[repo].get("image_on_every_push") else {}),
                 **({"deploy": DEPLOY_REBUILD} if table[repo].get("deploy_rebuild") else {}),
                 # The image job's PUBLISH condition: a pull request's or a branch's build is never published.
-                **({"deploy": "github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
-                    if rr.registry_of(table[repo]) == "ghcr" else rr.FORGE_PUBLISHES}
-                   if table[repo]["family"] == "image" else {}),
+                **({"deploy": IMAGE_DEPLOY[rr.registry_of(table[repo])]} if table[repo]["family"] == "image" else {}),
                 # Its own cases are below: one image's guard, and a deploy past all of them.
                 **({"docker": job.get("if"), "deploy": job.get("if")} if table[repo]["family"] == "images" else {}),
                 **({"release": rr.TAG_PUSH} if table[repo]["family"] == "tag-release" else {}),
@@ -174,7 +186,9 @@ for repo, wf in rendered.items():
     job = wf["jobs"]["publish"]
     guarded = job["steps"][-2:]
     check(f"{repo}: publish and served close the job", [s["name"] for s in guarded] == ["Publish", "Served"])
-    check(f"{repo}: both run on main only", all(s["if"] == "github.ref == 'refs/heads/main'" for s in guarded))
+    check(f"{repo}: both run on main only, served only past a publish",
+          guarded[0]["if"] == "github.ref == 'refs/heads/main'"
+          and guarded[1]["if"] == "github.ref == 'refs/heads/main' && steps.publish.outputs.published == 'true'")
     built = job["steps"][:-2]
     check(f"{repo}: the build runs on a pull request", all("if" not in s for s in built) and "if" not in job)
     check(f"{repo}: only the guarded steps hold a secret", "secrets." not in yaml.safe_dump({**job, "steps": built}))
@@ -251,12 +265,12 @@ def image_family_checks(repo, entry, wf):
     job = wf["jobs"]["image"]
     needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
     check(f"{repo}: image needs every gate", set(needs) == set(entry["gates"]))
-    env = job["steps"][-1]["env"]
+    env = work(job)["env"]
     if rr.registry_of(entry) == "forge":
         check(f"{repo}: PUBLISH is the token's guard",
               env.get("PUBLISH") == "${{ " + rr.FORGE_PUBLISHES + " }}" and env.get("FORGE_REGISTRY_TOKEN") == rr.FORGE_TOKEN)
         check(f"{repo}: deploys what PUBLISH published",
-              "deploy" not in wf["jobs"] or wf["jobs"]["deploy"].get("if") == rr.FORGE_PUBLISHES)
+              "deploy" not in wf["jobs"] or wf["jobs"]["deploy"].get("if") == IMAGE_DEPLOY["forge"])
     else:
         check(f"{repo}: a pull request holds no token", "github.event_name != 'pull_request' &&" in env.get("GHCR_WRITE_TOKEN", ""))
         check(f"{repo}: only main publishes", "refs/heads/main" in env.get("PUBLISH", "") and "pull_request" in env.get("PUBLISH", ""))
@@ -273,11 +287,11 @@ for repo, wf in rendered.items():
 # says, and the deploy does not wait on it: srv-apps runs none of them.
 def side_image_checks(repo, entry, wf):
     jobs = wf["jobs"]
-    image_env = jobs["image"]["steps"][-1]["env"]
+    image_env = work(jobs["image"])["env"]
     for name, side in entry.get("side_images", {}).items():
         job = jobs[name]
         needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
-        step = job["steps"][-1]
+        step = work(job)
         check(f"{repo}/{name}: needs every gate", set(needs) == set(entry["gates"]))
         check(f"{repo}/{name}: runs only where the image publishes", "${{ " + job["if"] + " }}" == image_env["PUBLISH"])
         check(f"{repo}/{name}: never on a pull request", "pull_request" not in job["if"])
@@ -354,7 +368,7 @@ for repo, wf in rendered.items():
                 if "secrets.FORGE_REGISTRY_TOKEN" in str(value):
                     check(f"{repo}/{job_id}/{key}: the push token is guarded", value == rr.FORGE_TOKEN)
 check("homelab-schema publishes with the forge push token",
-      rendered["homelab-schema"]["jobs"]["release"]["steps"][-1]["env"]["NODE_AUTH_TOKEN"] == rr.FORGE_TOKEN)
+      work(rendered["homelab-schema"]["jobs"]["release"])["env"]["NODE_AUTH_TOKEN"] == rr.FORGE_TOKEN)
 # homelab-grafana-generator installs a private package before it publishes (HL-945): its release
 # Install reads with the read token, and the push token stays on the semantic-release step alone.
 grafana_release = {s["name"]: s for s in rendered["homelab-grafana-generator"]["jobs"]["release"]["steps"]}
@@ -405,7 +419,7 @@ for repo, wf in rendered.items():
     check(f"{repo}: a tag starts the run", wf["on"]["push"]["tags"] == ["v*"])
     check(f"{repo}: main still starts the run", wf["on"]["push"]["branches"] == ["main"])
     check(f"{repo}: only a tag's push publishes", job["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
-    check(f"{repo}: the token is the publish step's alone", list(job["steps"][-1]["env"]) == ["FORGEJO_TOKEN"])
+    check(f"{repo}: the token is the publish step's alone", list(work(job)["env"]) == ["FORGEJO_TOKEN"])
 
 check("deploy.yml's step is found at HEAD", "curl" in rr.deploy_step_source("HEAD"))
 
@@ -502,7 +516,7 @@ check("every push: pull_request is not among the events", "pull_request" not in 
 check("every push: the release job still builds its tag",
       every_wf["jobs"]["docker"]["steps"][0]["env"]["REF"].startswith("refs/tags/v${{"))
 check("every push: deploy follows either build", every_wf["jobs"]["deploy"]["needs"] == ["docker", "rebuild"]
-      and "needs.docker.result == 'success' || needs.rebuild.result == 'success'" in every_wf["jobs"]["deploy"]["if"])
+      and every_wf["jobs"]["deploy"]["if"] == DEPLOY_REBUILD)
 
 
 def guard_is(expr, event, quality, release, version, ref="refs/heads/main"):
@@ -535,9 +549,11 @@ check("every push guard: a dispatch on a branch builds nothing",
 # Read from Forgejo's action_run: a schedule's ref is `main`, where a dispatch's is refs/heads/main.
 check("every push guard: a schedule builds on its bare ref",
       guard_is(guard, "schedule", "success", "skipped", "", ref="main") is True)
-# A queue strands its first job until ci-dispatch can retry one (HL-738).
+# No cancel of a branch's older runs, and no queue: a queue strands its first job until ci-dispatch
+# can retry one (HL-738), and a cancel hides what an older commit broke (HL-1221).
+NO_CANCEL = {"cancel-in-progress": False}
 for repo, wf in rendered.items():
-    check(f"{repo}: no queue yet", "concurrency" not in wf)
+    check(f"{repo}: every run finishes, unqueued", wf.get("concurrency") == NO_CANCEL)
 check("the note says a rebuild deploys", "The rebuild deploys too" in rr.render_repo("nilufer", table["nilufer"], DEPLOY))
 check("the note says a rebuild does not", "The rebuild does not deploy" in rr.render_repo(single, table[single], DEPLOY))
 check("without it, deploy follows docker alone", arm_wf["jobs"].get("deploy", {"needs": "docker"})["needs"] == "docker")
@@ -634,7 +650,7 @@ def needs_of(job):
     return [n] if isinstance(n, str) else list(n)
 
 
-def evaluate(expr, event, ref, needs, results, versions):
+def evaluate(expr, event, ref, needs, results, versions, latests=None):
     """The conditions' whole vocabulary; any other word is a NameError, so the case fails loudly."""
     def need(m, value):
         if m.group(1) not in needs:
@@ -642,6 +658,7 @@ def evaluate(expr, event, ref, needs, results, versions):
         return repr(value(m.group(1)))
     py = re.sub(r"needs\.([a-z0-9-]+)\.result", lambda m: need(m, results.get), expr)
     py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.version", lambda m: need(m, lambda j: versions.get(j, "")), py)
+    py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.latest", lambda m: need(m, lambda j: (latests or {}).get(j, "")), py)
     for word, value in (("github.event_name", repr(event)), ("github.ref", repr(ref)), ("always()", "True"),
                         ("&&", " and "), ("||", " or ")):
         py = py.replace(word, value)
@@ -650,7 +667,7 @@ def evaluate(expr, event, ref, needs, results, versions):
 
 def run(wf, event, ref, outcome):
     """Each job's result, and the jobs a runner took only to skip."""
-    jobs, results, versions, wasted = wf["jobs"], {}, {}, set()
+    jobs, results, versions, latests, wasted = wf["jobs"], {}, {}, {}, set()
     pending = list(jobs)
     while pending:
         job_id = next(j for j in pending if all(n in results for n in needs_of(jobs[j])))
@@ -660,20 +677,24 @@ def run(wf, event, ref, outcome):
         if "if" not in job:
             runs = green
         else:
-            value = evaluate(job["if"], event, ref, needs, results, versions)
+            value = evaluate(job["if"], event, ref, needs, results, versions, latests)
             runs = value if "always()" in job["if"] else green and value
             if not runs:
                 wasted.add(job_id)
-        results[job_id], version = outcome(job_id) if runs else ("skipped", "")
+        # A third value is the build's `latest` output: "false" when its branch had moved on (HL-1221).
+        result, version, *latest = outcome(job_id) if runs else ("skipped", "")
+        results[job_id] = result
         if version:
             versions[job_id] = version
+        if result == "success":
+            latests[job_id] = latest[0] if latest else "true"
     return results, wasted
 
 
 RUNS = (("push", "refs/heads/main"), ("pull_request", "refs/pull/7/head"), ("schedule", "main"),
         ("workflow_dispatch", "refs/heads/main"), ("workflow_dispatch", "refs/heads/forge-ci"))
 OUTCOMES = list(itertools.product(("success", "failure"), (("success", "1.2.3"), ("success", ""), ("failure", "")),
-                                  ("success", "failure")))
+                                  ("success", "stale", "failure")))
 
 
 def outcome_of(gates, gate, release, build):
@@ -682,7 +703,10 @@ def outcome_of(gates, gate, release, build):
             return release
         if job_id in gates:
             return (gate if job_id == gates[0] else "success"), ""
-        return (build if plain(job_id) in ("docker", "rebuild") else "success"), ""
+        if plain(job_id) in ("docker", "rebuild") or job_id == "image" or job_id.endswith("-image"):
+            # A stale build is green but left :latest to the newer run, which deploys instead.
+            return ("success", "", "false") if build == "stale" else (build, "")
+        return "success", ""
     return outcome
 
 
@@ -695,7 +719,7 @@ def split_cases(name, repo, entry):
     check(f"{name}: each file triggers as the model does", all(wf["on"][e] == model["on"][e] for wf in files.values() for e in wf["on"]))
     check(f"{name}: every file keeps the name required checks are keyed on", all(wf["name"] == "CI/CD" for wf in files.values()))
     check(f"{name}: every file mails a failed run", all(wf["enable-email-notifications"] is True for wf in files.values()))
-    check(f"{name}: no file has a queue", all("concurrency" not in wf for wf in files.values()))
+    check(f"{name}: every file lets each run finish, unqueued", all(wf.get("concurrency") == NO_CANCEL for wf in files.values()))
     for f, wf in files.items():
         for job_id, job in wf["jobs"].items():
             same = {k: v for k, v in job.items() if k not in ("needs", "if")}
@@ -803,6 +827,18 @@ def ghcr_twin(repo):
     return entry
 
 
+# The move of :latest (HL-1221) reads the push token in this one line, to trade it at the registry's
+# token realm over https: never into argv or a log.
+MOVE_READS = {"FORGE_REGISTRY_TOKEN":
+              'CREDENTIAL = os.environ.get("FORGE_REGISTRY_USER", ""), os.environ.get("FORGE_REGISTRY_TOKEN", "")'}
+
+
+def mover(step, name):
+    return (step.get("name") == "Move latest" and name in MOVE_READS
+            and step.get("run") == rr.move_latest_run("forge")
+            and [line for line in step["run"].splitlines() if name in line] == [MOVE_READS[name]])
+
+
 def script_call(run):
     """The repo's own build script, alone or told which image; sync-repos.sh holds it to its contract."""
     return re.fullmatch(re.escape(rr.BUILD_IMAGE) + r"( [a-z][a-z0-9-]*)?", run) is not None
@@ -869,12 +905,14 @@ for (repo, events), text in forge_renders.items():
             check(f"{where}/{job_id}: the image is the forge's", env.get("IMAGE") == f"forgejo.lepaux.com/dlepaux/{repo}")
             check(f"{where}/{job_id}: the user is the repo var", env.get("FORGE_REGISTRY_USER") == "${{ vars.FORGE_REGISTRY_USER }}")
             # A step that holds it logs in with it: inline, or in the repo's build script.
-            check(f"{where}/{job_id}: only a step that logs in holds {name}", script_call(body) or stdin_login + "\n" in body)
+            check(f"{where}/{job_id}: only a step that logs in holds {name}",
+                  script_call(body) or stdin_login + "\n" in body or mover(step, name))
             # Past its emptiness check and its stdin login, a script names the token nowhere: an echo, a
             # `docker login -p` or a `-e` beside them would leak it.
             named = [line for line in body.splitlines() if name in line]
             allowed = [line for line in named if re.fullmatch(r': "\$\{' + name + r':\?[^}$`]*\}"', line) or line == stdin_login]
-            check(f"{where}/{job_id}: {name} is in no argv or log", named == allowed and (script_call(body) or len(named) == 2))
+            check(f"{where}/{job_id}: {name} is in no argv or log",
+                  mover(step, name) or named == allowed and (script_call(body) or len(named) == 2))
         check(f"{where}: every {'/'.join(holders)} job holds {name}, and no other job",
               {j for j, _ in steps} == {j for j in wf["jobs"] if plain(j) in holders
                                                   or ("image" in holders and j in table[repo].get("side_images", {}))})
@@ -1067,19 +1105,21 @@ with tempfile.TemporaryDirectory() as tmp:
     def pushed(calls):
         return [c.split(" ")[3] for c in calls if c.startswith("manifest push --purge ")]
 
-    rc, calls, _, _ = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", **merge)
-    tags = [f"{IMG}:sha-{head[:7]}", f"{IMG}:1.2.3", f"{IMG}:1.2", f"{IMG}:latest"]
+    rc, calls, output, _ = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", **merge)
+    tags = [f"{IMG}:sha-{head[:7]}", f"{IMG}:1.2.3", f"{IMG}:1.2"]
     creates = [i for i, c in enumerate(calls) if c.startswith("manifest create ")]
     pushes = [i for i, c in enumerate(calls) if c.startswith("manifest push ")]
     check("the forge merge passes, logged in first", rc == 0 and bool(calls) and calls[0].startswith("login "))
     check("each tag's list is the two legs by digest",
           [calls[i] for i in creates] == [f"manifest create {t} {IMG}@{ARM} {IMG}@{X64}" for t in tags])
     check("every list is checked before any tag moves", creates and pushes and max(creates) < min(pushes))
-    check("the tags move in order, :latest last", pushed(calls) == tags)
+    check("the tags move in order, never :latest", pushed(calls) == tags)
     check("each list is read back after it is made and after it is pushed",
           all(calls[i + 1] == f"manifest inspect {calls[i].split(' ')[-1 if i in pushes else 2]}" for i in creates + pushes))
-    rc, calls, _, _ = forge_script(rr.FORGE_MERGE_LEGS, **merge)
-    check("a rebuild's merge moves its commit's tag and :latest only", rc == 0 and pushed(calls) == [tags[0], tags[-1]])
+    check("the merge names its commit's tag for the move of :latest", output == f"latest={tags[0]}\n")
+    rc, calls, output, _ = forge_script(rr.FORGE_MERGE_LEGS, **merge)
+    check("a rebuild's merge moves its commit's tag only, and names it for :latest",
+          rc == 0 and pushed(calls) == [tags[0]] and output == f"latest={tags[0]}\n")
     # `create` fetches each leg by its digest, so before a push only the platforms can be wrong: here
     # the x64 leg's digest names an arm64 image.
     rc, calls, _, said = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", **merge, STUB_X64_ARCH="arm64")
@@ -1088,8 +1128,8 @@ with tempfile.TemporaryDirectory() as tmp:
     rc, calls, _, said = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", **merge, STUB_SERVES="sha256:" + "c" * 64)
     check("a push the registry serves otherwise stops the merge there",
           rc != 0 and pushed(calls) == tags[:1] and "not the legs" in said)
-    rc, calls, _, _ = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", **merge, STUB_FAIL_PUSH=tags[2])
-    check("a failed push leaves :latest where it was", rc != 0 and pushed(calls) == tags[:3])
+    rc, calls, output, _ = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", **merge, STUB_FAIL_PUSH=tags[2])
+    check("a failed push names nothing for :latest", rc != 0 and pushed(calls) == tags[:3] and output == "")
     rc, calls, _, said = forge_script(rr.FORGE_MERGE_LEGS, VERSION="1.2.3", DIGEST_ARM64="", DIGEST_X64=X64)
     check("a leg that left no digest stops the forge merge before any docker call",
           rc == 1 and calls == [] and "a leg left no digest" in said)
@@ -1257,6 +1297,165 @@ check("a call that may have arrived is never sent twice", rc == 1 and calls == 1
 for name, key in (("empty", ""), ("a double quote", 'a"b'), ("a backslash", "a\\b"), ("a newline", "a\nb")):
     rc, out, calls, *_ = trigger_step(key, [0])
     check(f"a key holding {name} is refused before any call", rc == 1 and calls == 0 and "::error::" in out)
+
+
+# The move of :latest (HL-1221) and the head guard, run in-process against a fake forge and registry:
+# urlopen is the scripts' one way out, so patching it sees every request they make.
+import base64, hashlib, io, json as _json, urllib.error, urllib.request
+from email.message import Message
+
+HEAD = "a" * 40
+LIST = _json.dumps({"schemaVersion": 2, "manifests": []}).encode()
+LIST_TYPE = "application/vnd.oci.image.index.v1+json"
+
+
+class FakeRemote:
+    def __init__(self, head=HEAD, branch_status=200, secret="the-token", serves_other=False):
+        self.head, self.branch_status, self.secret, self.serves_other = head, branch_status, secret, serves_other
+        self.manifests = {("dlepaux/x", "sha-aaaaaaa"): (LIST_TYPE, LIST)}
+        self.requests = []
+
+    def answer(self, status, body=b"", headers=None):
+        msg = Message()
+        for k, v in (headers or {}).items():
+            msg[k] = v
+        if status >= 400:
+            raise urllib.error.HTTPError("u", status, "no", msg, io.BytesIO(body))
+
+        class Answer:
+            def __enter__(s):
+                return s
+
+            def __exit__(s, *a):
+                return False
+        a = Answer()
+        a.status, a.headers, a.read = status, msg, lambda: body
+        return a
+
+    def urlopen(self, request, timeout=None):
+        url, method, headers = request.full_url, request.get_method(), {k.lower(): v for k, v in request.header_items()}
+        self.requests.append((method, url, headers))
+        if url.startswith("https://forge.test/api/v1/repos/dlepaux/x/branches/"):
+            if headers.get("authorization") != "token run-token" or self.branch_status != 200:
+                return self.answer(self.branch_status if self.branch_status != 200 else 401)
+            return self.answer(200, _json.dumps({"commit": {"id": self.head}}).encode())
+        if url == "https://forgejo.lepaux.com/v2/":
+            return self.answer(401, headers={"WWW-Authenticate":
+                               'Bearer realm="https://forgejo.lepaux.com/v2/token",service="container_registry"'})
+        if url.startswith("https://forgejo.lepaux.com/v2/token?"):
+            want = "Basic " + base64.b64encode(f"dlepaux:{self.secret}".encode()).decode()
+            return self.answer(200, b'{"token": "bearer-1"}') if headers.get("authorization") == want else self.answer(401)
+        m = re.fullmatch(r"https://forgejo\.lepaux\.com/v2/(.+)/manifests/([^/]+)", url)
+        if m and headers.get("authorization") == "Bearer bearer-1":
+            key = (m.group(1), m.group(2))
+            if method == "PUT":
+                self.manifests[key] = (headers["content-type"], request.data)
+                return self.answer(201)
+            if key not in self.manifests:
+                return self.answer(404)
+            media, body = self.manifests[key]
+            digest = "sha256:" + hashlib.sha256(b"other" if self.serves_other else body).hexdigest()
+            return self.answer(200, b"" if method == "HEAD" else body,
+                               {"Content-Type": media, "Docker-Content-Digest": digest})
+        return self.answer(403)
+
+
+
+def run_py(script, remote, **env):
+    """The script's exit code, what it wrote to GITHUB_OUTPUT, what it printed, and the requests it made."""
+    out = tempfile.NamedTemporaryFile("r", delete=False)
+    base = {"GITHUB_OUTPUT": out.name, "GITHUB_API_URL": "https://forge.test/api/v1", "GITHUB_REPOSITORY": "dlepaux/x",
+            "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": HEAD, "RUN_TOKEN": "run-token",
+            "IMAGE": "forgejo.lepaux.com/dlepaux/x", "REF": "forgejo.lepaux.com/dlepaux/x:sha-aaaaaaa",
+            "GUARD": "true", "REQUIRE": "true", "FORGE_REGISTRY_USER": "dlepaux", "FORGE_REGISTRY_TOKEN": "the-token"}
+    saved, real_open, real_sleep = dict(os.environ), urllib.request.urlopen, __import__("time").sleep
+    os.environ.clear()
+    os.environ.update({k: v for k, v in {**base, **env}.items() if v is not None})
+    urllib.request.urlopen, __import__("time").sleep = remote.urlopen, lambda s: None
+    real_stdout, sys.stdout = sys.stdout, io.StringIO()
+    code = 0
+    try:
+        exec(compile(script, "<move>", "exec"), {"__name__": "__main__"})
+    except SystemExit as e:
+        code = e.code or 0
+    finally:
+        printed, sys.stdout = sys.stdout.getvalue(), real_stdout
+        os.environ.clear()
+        os.environ.update(saved)
+        urllib.request.urlopen, __import__("time").sleep = real_open, real_sleep
+    said = open(out.name).read()
+    os.remove(out.name)
+    return code, said, printed, remote.requests
+
+
+MOVE = rr.move_latest_run("forge").split("<<'PY'\n", 1)[1].rsplit("PY\n", 1)[0]
+check("the move step's run is its script in a heredoc, failing the step on any error",
+      rr.move_latest_run("forge").startswith("set -euo pipefail\npython3 -I - <<'PY'\n"))
+check("a GHCR move reads GHCR's credential alone",
+      "FORGE_REGISTRY_TOKEN" not in rr.move_latest_run("ghcr") and 'os.environ.get("GHCR_WRITE_TOKEN", "")' in rr.move_latest_run("ghcr"))
+
+
+def puts(requests):
+    return [u for m, u, _ in requests if m == "PUT"]
+
+
+latest = ("dlepaux/x", "latest")
+for name, remote, env in (("a guarded run at the head", FakeRemote(), {}),
+                          ("a release, unguarded, behind the head", FakeRemote(head="b" * 40), {"GUARD": "false"}),
+                          ("a schedule on its bare ref", FakeRemote(), {"GITHUB_REF": "main"})):
+    code, said, _, requests = run_py(MOVE, remote, **env)
+    check(f"move: {name} moves :latest to the ref's own bytes",
+          code == 0 and said == "moved=true\n" and remote.manifests.get(latest) == (LIST_TYPE, LIST))
+    check(f"move: {name} never puts the token in a URL", not any("the-token" in u or "run-token" in u for _, u, _ in requests))
+remote = FakeRemote(head="b" * 40)
+code, said, _, requests = run_py(MOVE, remote)
+check("move: a guarded run whose branch moved on leaves :latest alone", code == 0 and said == "moved=false\n" and puts(requests) == [])
+for name, env, remote, word in (
+    ("an empty REF a build must name", {"REF": ""}, FakeRemote(), "named no image"),
+    ("REF is :latest itself", {"REF": "forgejo.lepaux.com/dlepaux/x:latest"}, FakeRemote(), "no pushed tag"),
+    ("REF is another image", {"REF": "forgejo.lepaux.com/dlepaux/y:sha-aaaaaaa"}, FakeRemote(), "no pushed tag"),
+    ("a GUARD that is neither", {"GUARD": ""}, FakeRemote(), "GUARD"),
+    ("a branch the forge does not tell", {}, FakeRemote(branch_status=404), "did not tell"),
+    ("no run token", {"RUN_TOKEN": ""}, FakeRemote(), "RUN_TOKEN is empty"),
+    ("an empty push token", {"FORGE_REGISTRY_TOKEN": ""}, FakeRemote(), "credential"),
+    ("a refused push token", {}, FakeRemote(secret="another"), "refused the push credential"),
+    ("a ref the registry lacks", {"REF": "forgejo.lepaux.com/dlepaux/x:sha-bbbbbbb"}, FakeRemote(), "could not be read back"),
+    ("a :latest served as another digest", {}, FakeRemote(serves_other=True), "serves"),
+):
+    code, said, printed, requests = run_py(MOVE, remote, **env)
+    check(f"move: {name} fails the step, naming why", code == 1 and word in printed and "moved=true" not in said)
+code, said, _, requests = run_py(MOVE, FakeRemote(), REF="", REQUIRE="false")
+check("move: a build that named no ref, where none is required, moves nothing", code == 0 and said == "moved=false\n" and requests == [])
+code, said, _, requests = run_py(MOVE, FakeRemote(), PUBLISH="false", FORGE_REGISTRY_TOKEN="")
+check("move: a run that publishes nothing asks nothing of anyone", code == 0 and said == "moved=false\n" and requests == [])
+
+GUARD = rr.HEAD_GUARD_PY
+for name, remote, env, want in (("at the head", FakeRemote(), {}, 0), ("moved on", FakeRemote(head="b" * 40), {}, 10),
+                                ("unanswered", FakeRemote(branch_status=500), {}, 1),
+                                ("on a tag's ref", FakeRemote(), {"GITHUB_REF": "refs/tags/v1.0.0"}, 1)):
+    code, _, _, requests = run_py(GUARD, remote, **env)
+    check(f"head guard: a run {name} exits {want}", code == want)
+    if name == "unanswered":
+        check("head guard: a 5xx is asked three times before it fails", len(requests) == 3)
+
+for name, script, faults in (
+    ("pushes :latest", 'docker push "$IMAGE:latest"\n', 1),
+    ("tags :latest in a build", 'docker buildx build --push -t "$IMAGE:latest" .\n', 1),
+    ("names its ref for the move", 'echo "latest=$IMAGE:sha-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"\n', 0),
+    ("tags a -latest suffix", 'docker push "$IMAGE:node-latest"\n', 0),
+    ("tags a latest- prefix", 'docker push "$IMAGE:latest-node"\n', 0),
+    ("defaults a variable", 'TAG="${TAG:-latest}"\n', 0),
+):
+    check(f"latest_faults: a script that {name} has {faults} fault", len(rr.latest_faults(script)) == faults)
+
+# A rebuild that found its branch moved on is green but deploys nothing: the newer run deploys.
+stale_repo = next(r for r, e in table.items() if e.get("deploy_rebuild") and not e.get("multi_arch"))
+stale_wf = yaml.safe_load(rr.render_repo(stale_repo, table[stale_repo], DEPLOY))
+stale_gates = [j for j in stale_wf["jobs"] if "if" not in stale_wf["jobs"][j] and not needs_of(stale_wf["jobs"][j])]
+for build, deploys in (("success", True), ("stale", False)):
+    results, _ = run(stale_wf, "schedule", "main", outcome_of(stale_gates, "success", ("success", ""), build))
+    check(f"{stale_repo}: a {build} rebuild {'deploys' if deploys else 'deploys nothing'}",
+          (results["deploy"] == "success") is deploys)
 
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

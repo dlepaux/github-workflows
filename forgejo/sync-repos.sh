@@ -30,6 +30,9 @@ while read -r repo workflow; do
     if grep -q '\.forgejo/build-image\.sh' <<< "$want" && grep -q 'FORGE_REGISTRY_TOKEN' <<< "$want" \
       && [ -f "$dir/.forgejo/build-image.sh" ]; then
       python3 "$HERE/render_repo.py" --check-forge-script "$dir/.forgejo/build-image.sh" || stale=1
+    elif grep -q '\.forgejo/build-image\.sh' <<< "$want" && [ -f "$dir/.forgejo/build-image.sh" ]; then
+      # A GHCR script holds the one rule both registries share: the render moves :latest (HL-1221).
+      python3 "$HERE/render_repo.py" --check-latest "$dir/.forgejo/build-image.sh" || stale=1
     fi
   else
     mkdir -p "$(dirname "$target")"
