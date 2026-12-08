@@ -668,13 +668,16 @@ check("jidoka: lint, test and extras run side by side", all("needs" not in jidok
 check("jidoka: test keeps a sized runner to itself", jidoka["test"]["runs-on"][-1] == "ci-sized")
 check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")
 check("jidoka: lint runs on a heavy runner", jidoka["lint"]["runs-on"][-1] == "ci-heavy")
-# Nothing of the one gate it was is lost: the same steps, in the same order within each gate.
-was = [s["name"] for s in yaml.safe_load(subprocess.run(
-    ["git", "-C", root, "show", "origin/main:forgejo/repos.yml"], capture_output=True, text=True, check=True
-).stdout)["jidoka"]["gates"]["quality"]["steps"] if isinstance(s, dict)]
-now = [s["name"] for g in ("lint", "test", "extras") for s in table["jidoka"]["gates"][g]["steps"]
-       if isinstance(s, dict) and s["name"] != "Point at the runner's toolchain"]
-check("jidoka: every step the one gate ran, run once", sorted(now) == sorted(n for n in was if n != "Point at the runner's toolchain"))
+# Nothing of the one gate it was is lost: each step the one gate ran, in one gate alone and in its order.
+# The list is written out here, since main stops carrying the one gate once this lands.
+steps = {g: [s["name"] for s in table["jidoka"]["gates"][g]["steps"]
+             if isinstance(s, dict) and s["name"] != "Point at the runner's toolchain"]
+         for g in ("lint", "test", "extras")}
+check("jidoka: every step the one gate ran, run once", steps == {
+    "lint": ["Build script", "Format", "Clippy", "Each crate alone", "Docs", "Dependencies"],
+    "test": ["Test"],
+    "extras": ["Wide sweep", "The page in a browser"],
+})
 
 
 def gather_exit(job, results):

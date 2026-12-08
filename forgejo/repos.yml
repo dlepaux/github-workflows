@@ -790,7 +790,7 @@ jidoka:
   gates:
     lint:
       class: heavy
-      timeout: 30
+      timeout: 40
       steps:
       - name: Point at the runner's toolchain
         run: |
@@ -834,7 +834,7 @@ jidoka:
         run: cargo test --locked --no-fail-fast
     extras:
       class: browser
-      timeout: 40
+      timeout: 45
       steps:
       - name: Point at the runner's toolchain
         run: |
