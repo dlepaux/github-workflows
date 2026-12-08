@@ -666,6 +666,8 @@ check("jidoka: the image needs quality alone", jidoka["image"]["needs"] == "qual
 check("jidoka: the sandbox needs quality alone", jidoka["sandbox"]["needs"] == "quality")
 check("jidoka: lint, test and extras run side by side", all("needs" not in jidoka[g] for g in ("lint", "test", "extras")))
 check("jidoka: test keeps a sized runner to itself", jidoka["test"]["runs-on"][-1] == "ci-sized")
+check("jidoka: test builds with line tables only (HL-1253)",
+      jidoka["test"].get("env") == {"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"})
 check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")
 check("jidoka: lint runs on a heavy runner", jidoka["lint"]["runs-on"][-1] == "ci-heavy")
 # Nothing of the one gate it was is lost: each step the one gate ran, in one gate alone and in its order.

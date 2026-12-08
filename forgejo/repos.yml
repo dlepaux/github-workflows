@@ -822,6 +822,10 @@ jidoka:
     test:
       class: sized
       timeout: 40
+      # Line tables only (HL-1253): full debuginfo filled ci-sized's 3G and swapped 1.4G at link in run 153,
+      # and this gate is the run's critical path. Backtraces keep their files and lines.
+      env:
+        CARGO_PROFILE_DEV_DEBUG: line-tables-only
       steps:
       - name: Point at the runner's toolchain
         run: |
