@@ -52,8 +52,9 @@ BUILD_IMAGE = ".forgejo/build-image.sh"
 # large is a heavy job on the bigger reservation (docs/ci-capacity.md in homelab): arm64 only, and only
 # for a repo measured past lean's, as its own label is what routes it to that Nomad job. sized is a heavy
 # job that keeps a Pi 5's cores to itself (about 3.4 of 4, HL-1066): arm64 only, one per runner, and
-# srv-core refuses it, so two of them never share three CI cores (HL-1225).
-CLASSES = ("heavy", "medium", "large", "sized")
+# srv-core refuses it, so two of them never share three CI cores (HL-1225). browser is a heavy job on the
+# clients that carry a browser's system libraries (HL-927), which srv-core and srv-apps refuse (HL-974).
+CLASSES = ("heavy", "medium", "large", "sized", "browser")
 GATE_REQUIRED = {"class", "timeout", "steps"}
 GATE_KEYS = GATE_REQUIRED | {"env"}
 FAMILY_KEYS = {
@@ -688,8 +689,55 @@ def gate_job(repo, gate_id, gate):
     return job
 
 
+# HL-1252: gates that run side by side, gathered under the one name a branch rule and a deploy read. A
+# gate whose need failed, was cancelled or was skipped is skipped itself, and a skipped job's status may
+# pass a required check, so the gathering job always runs and passes only when every gate it gathers
+# succeeded, whatever the forge makes of a skip (the pattern of rust-service.yml's release).
+GATHER_RUN = """set -eu
+failed=0
+for gate in $RESULTS; do
+  case "$gate" in
+    *=success) ;;
+    *) echo "::error::the gate ${gate%%=*} ended ${gate#*=}, not success"; failed=1 ;;
+  esac
+done
+exit "$failed"
+"""
+
+
+def gather_job(repo, gate_id, gate, gates):
+    """A gate that runs nothing of its own: it passes when each gate it gathers succeeded."""
+    checked_keys(f"{repo}/{gate_id}", gate, {"gathers"}, {"gathers"})
+    gathered = gate["gathers"]
+    if (not isinstance(gathered, list) or not gathered or len(set(gathered)) != len(gathered)
+            or any(g not in gates or "gathers" in gates[g] for g in gathered)):
+        raise RenderError(f"{repo}/{gate_id}: gathers takes a list of the repo's other gates, each once")
+    results = " ".join(f"{g}=${{{{ needs.{g}.result }}}}" for g in gathered)
+    return {
+        "needs": needing(list(gathered)),
+        "if": "always()",
+        "runs-on": runs_on("medium"),
+        "timeout-minutes": 5,
+        "steps": [{"name": "Every gate succeeded", "env": {"RESULTS": results}, "run": GATHER_RUN}],
+    }
+
+
 def gate_jobs(repo, entry):
-    return {g: gate_job(repo, g, spec) for g, spec in entry.get("gates", {}).items()}
+    gates = entry.get("gates", {})
+    return {g: gather_job(repo, g, spec, gates) if isinstance(spec, dict) and "gathers" in spec
+            else gate_job(repo, g, spec) for g, spec in gates.items()}
+
+
+def gate_ends(gates):
+    """The gates a later job needs: each one no gathering gate gathers, as a gathered gate's red is its
+    gathering gate's."""
+    gathered = {n for job in gates.values() for n in needs_list(job)}
+    return [g for g in gates if g not in gathered]
+
+
+def needs_list(job):
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else list(needs)
 
 
 def needing(jobs):
@@ -758,7 +806,7 @@ def release_job(gates, install=False, release_env=None, version_output=False, pu
         "env": env,
         "run": DEPLOY_KEY_PUSH_RUN if deploy_key else SEMANTIC_RELEASE,
     })
-    job = {"needs": needing(list(gates))} if gates else {}
+    job = {"needs": needing(gate_ends(gates))} if gates else {}
     if not push_only:
         job["if"] = "github.event_name == 'push'"
     job.update({
@@ -1037,10 +1085,10 @@ def every_push_guard(gates, push_only=False):
     In a file that triggers on a push alone there is no skipped release to let through, so the job needs
     every gate and the release green, which is the default rule, and only the version is left to read.
     """
-    needs = list(gates) + ["release"]
+    needs = gate_ends(gates) + ["release"]
     if push_only:
         return {"needs": needs, "if": "needs.release.outputs.version == ''"}
-    green = " && ".join(f"needs.{g}.result == 'success'" for g in gates)
+    green = " && ".join(f"needs.{g}.result == 'success'" for g in gate_ends(gates))
     return {
         "needs": needs,
         "if": (
@@ -1083,7 +1131,7 @@ def service_publishers(repo, entry, gates, events):
     rebuilds = bool(events & {"schedule", "workflow_dispatch"}) or (builds_release and every_push)
     docker_guard = {"needs": "release", "if": "needs.release.outputs.version != ''"}
     # Every gate, as for a release: a rebuild moves :latest too, so it may not publish past a red one.
-    rebuild_guard = {"needs": needing(list(gates))} if gates else {}
+    rebuild_guard = {"needs": needing(gate_ends(gates))} if gates else {}
     # Named, not `!= 'push'`: a pull request must never publish :latest.
     rebuild_guard["if"] = REBUILD_EVENTS
     if every_push and builds_release:
@@ -1198,7 +1246,7 @@ def image_workflow(repo, entry, deploy_step_run):
     On the forge, PUBLISH is FORGE_PUBLISHES itself, which this family's triggers make the same runs as
     GHCR's condition, so the token is set exactly when the script may push."""
     gates = gate_jobs(repo, entry)
-    job = {"needs": needing(list(gates))}
+    job = {"needs": needing(gate_ends(gates))}
     if not entry.get("image_on_pull_request", False):
         job["if"] = "github.event_name != 'pull_request'"
     if registry_of(entry) == "ghcr":
@@ -1256,7 +1304,7 @@ def side_image_jobs(repo, entry, gates, publishes, push_step_env):
                 for k, v in env.items()):
             raise RenderError(f"{repo}/{name}: env takes only new names set from a repo variable (${{{{ vars.NAME }}}})")
         jobs[name] = {
-            "needs": needing(list(gates)),
+            "needs": needing(gate_ends(gates)),
             "if": publishes,
             "runs-on": runs_on("heavy"),
             "timeout-minutes": image["timeout"],
@@ -1277,10 +1325,10 @@ def images_workflow(repo, entry, deploy_step_run):
     since a build moves a `latest` that something else may be pulling."""
     gates = gate_jobs(repo, entry)
     release = release_job(gates, version_output=True, deploy_key=release_push_key(repo, entry))
-    green = " && ".join(f"needs.{g}.result == 'success'" for g in gates)
+    green = " && ".join(f"needs.{g}.result == 'success'" for g in gate_ends(gates))
     version = "needs.release.outputs.version"
     guard = {
-        "needs": list(gates) + ["release"],
+        "needs": gate_ends(gates) + ["release"],
         "if": (
             f"always() && {ON_MAIN} && {green} && (github.event_name == 'workflow_dispatch'"
             f" || (github.event_name == 'push' && needs.release.result == 'success' && {version} != ''))"
@@ -1319,7 +1367,7 @@ def tag_release_workflow(repo, entry):
     """A person tags the version, and the repo's own script publishes it, past green gates."""
     gates = gate_jobs(repo, entry)
     release = {
-        "needs": needing(list(gates)),
+        "needs": needing(gate_ends(gates)),
         "if": TAG_PUSH,
         "runs-on": runs_on("heavy"),
         "timeout-minutes": entry["release_timeout"],

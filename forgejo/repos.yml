@@ -779,15 +779,17 @@ shelfwright:
 jidoka:
   family: image
   note: |-
-    quality is the gate Jidoka's hand-written ci.yml held, step for step, with 40 minutes where it ran 24.
-    It is sized (HL-1225): two on srv-core's three CI cores, with an image build beside them, ran past 40
-    minutes and were both killed, where alone on a runner it takes 21 to 24. Every push to main builds the
+    quality is the gate Jidoka's hand-written ci.yml held, step for step, split since HL-1252 into three gates
+    that run side by side, where one ran them in turn for 24 to 28 minutes: lint, test on its own sized
+    runner (HL-1225: two sized jobs never share srv-core's three CI cores), and extras, the wide sweep and
+    the page in a browser. quality gathers them under the one name main's branch rule and Jidoka's deploy
+    read, and fails unless each succeeded. Every push to main builds the
     arm64 server image, publishes sha-<commit>, moves :latest from main's newest run (HL-1221) and asks srv-apps to deploy it; the deploy
     guard checks the new image and puts the last one back when it is not healthy (HL-1204). No release
     commit: Jidoka's main takes pushes only through its approved merges, so nothing here pushes to it.
   gates:
-    quality:
-      class: sized
+    lint:
+      class: heavy
       timeout: 40
       steps:
       - name: Point at the runner's toolchain
@@ -811,8 +813,36 @@ jidoka:
         run: |
           set -eu
           for crate in crates/*/; do cargo check --locked -p "$(basename "$crate")"; done
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: Dependencies
+        run: cargo deny check
+    test:
+      class: sized
+      timeout: 40
+      steps:
+      - name: Point at the runner's toolchain
+        run: |
+          {
+            echo "PATH=/home/runner-ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+            echo "RUSTUP_HOME=/home/runner-ci/.rustup"
+          } >> "$GITHUB_ENV"
+      - checkout
       - name: Test
         run: cargo test --locked --no-fail-fast
+    extras:
+      class: browser
+      timeout: 45
+      steps:
+      - name: Point at the runner's toolchain
+        run: |
+          {
+            echo "PATH=/home/runner-ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+            echo "RUSTUP_HOME=/home/runner-ci/.rustup"
+          } >> "$GITHUB_ENV"
+      - checkout
       # Jidoka's ruling 62: the gate plays seeds 1 to 300, and the faults found on 3 December sat past them.
       - name: Wide sweep
         run: cargo test --locked --profile sweep -p jidoka-core --test invariants -- --ignored
@@ -825,12 +855,8 @@ jidoka:
           npm ci --ignore-scripts --prefix crates/jidoka-server/tests/browser
           (cd crates/jidoka-server/tests/browser && npx --no-install playwright install --only-shell chromium)
           cargo test --locked -p jidoka-server --test browser -- --ignored --exact the_pages_four_checks_in_a_real_browser
-      - name: Docs
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
-      - name: Dependencies
-        run: cargo deny check
+    quality:
+      gathers: [lint, test, extras]
   image_timeout: 45
   # The executor's sandbox images (JID-61), built beside the server's on every push to main and not on a
   # pull request: build-image.sh sandbox publishes $IMAGE-sbx-runner, -sbx-runner-ca (jidoka.lab's CA
