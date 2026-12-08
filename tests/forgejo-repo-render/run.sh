@@ -51,6 +51,12 @@ def checkouts(job):
     return [s for s in job["steps"] if "git init" in (s.get("run") or "")]
 
 
+def ends(entry):
+    """The gates a later job needs: each one no gathering gate gathers (HL-1252)."""
+    gathered = {g for spec in entry["gates"].values() for g in spec.get("gathers", [])}
+    return {g for g in entry["gates"] if g not in gathered}
+
+
 rendered = {r: yaml.safe_load(rr.render_repo(r, e, DEPLOY)) for r, e in table.items()}
 
 for repo, wf in rendered.items():
@@ -175,8 +181,11 @@ for repo, wf in rendered.items():
             # A gate runs on the pull request, so only the read-only install token may reach it.
             names = set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(job)))
             # HUB_SOURCES_READ_TOKEN is read:repository on the hub's sources alone (homelab HL-947).
+            # A gathering gate's one condition is always(), so a red gate it gathers fails it (HL-1252).
+            gathering = "gathers" in table[repo].get("gates", {}).get(job_id, {})
             check(f"{repo}/{job_id}: a gate holds no write secret",
-                  "if" not in job and names <= {"NPM_TOKEN", "FORGE_PACKAGE_READ_TOKEN", "HUB_SOURCES_READ_TOKEN"})
+                  job.get("if") == ("always()" if gathering else None)
+                  and names <= {"NPM_TOKEN", "FORGE_PACKAGE_READ_TOKEN", "HUB_SOURCES_READ_TOKEN"})
 
 # A site builds on a pull request and publishes on main only: the key sits on the guarded step, and
 # what it uploads is what the gates in the same job just built.
@@ -264,7 +273,7 @@ for repo, wf in rendered.items():
 def image_family_checks(repo, entry, wf):
     job = wf["jobs"]["image"]
     needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
-    check(f"{repo}: image needs every gate", set(needs) == set(entry["gates"]))
+    check(f"{repo}: image needs every gate", set(needs) == ends(entry))
     env = work(job)["env"]
     if rr.registry_of(entry) == "forge":
         check(f"{repo}: PUBLISH is the token's guard",
@@ -292,7 +301,7 @@ def side_image_checks(repo, entry, wf):
         job = jobs[name]
         needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
         step = work(job)
-        check(f"{repo}/{name}: needs every gate", set(needs) == set(entry["gates"]))
+        check(f"{repo}/{name}: needs every gate", set(needs) == ends(entry))
         check(f"{repo}/{name}: runs only where the image publishes", "${{ " + job["if"] + " }}" == image_env["PUBLISH"])
         check(f"{repo}/{name}: never on a pull request", "pull_request" not in job["if"])
         check(f"{repo}/{name}: the script is told which images", step["run"] == f"{rr.BUILD_IMAGE} {name}")
@@ -415,7 +424,7 @@ for repo, wf in rendered.items():
         continue
     job = wf["jobs"]["release"]
     needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
-    check(f"{repo}: release needs every gate", set(needs) == set(table[repo]["gates"]))
+    check(f"{repo}: release needs every gate", set(needs) == ends(table[repo]))
     check(f"{repo}: a tag starts the run", wf["on"]["push"]["tags"] == ["v*"])
     check(f"{repo}: main still starts the run", wf["on"]["push"]["branches"] == ["main"])
     check(f"{repo}: only a tag's push publishes", job["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
@@ -637,12 +646,67 @@ for name, mutate, word in [
     refuses(name, service, entry, word)
 
 # HL-1225: a gate's class is its label, which is all that routes it to its Nomad job.
-for job_class in ("heavy", "medium", "large", "sized"):
+for job_class in ("heavy", "medium", "large", "sized", "browser"):
     entry = copy.deepcopy(table[service])
     gate_id, gate = next(iter(entry["gates"].items()))
     gate["class"] = job_class
     job = rr.gate_job(service, gate_id, gate)
     check(f"a {job_class} gate runs on ci-{job_class}", job["runs-on"] == ["self-hosted", "arm64", f"ci-{job_class}"])
+
+# HL-1252: gates side by side, gathered under the one name a branch rule and a deploy read. A gate whose
+# need did not succeed is skipped, and a skipped job's status may pass a required check, so the gathering
+# gate always runs and fails unless each gate it gathers succeeded: a red, a cancelled and a skipped
+# gate each fail it, as its own step decides with the forge's results put in.
+jidoka = rendered["jidoka"]["jobs"]
+gather = jidoka["quality"]
+check("jidoka: quality gathers lint, test and extras", gather["needs"] == ["lint", "test", "extras"])
+check("jidoka: quality always runs", gather["if"] == "always()")
+check("jidoka: quality runs nothing of the repo's", checkouts(gather) == [] and len(gather["steps"]) == 1)
+check("jidoka: the image needs quality alone", jidoka["image"]["needs"] == "quality")
+check("jidoka: the sandbox needs quality alone", jidoka["sandbox"]["needs"] == "quality")
+check("jidoka: lint, test and extras run side by side", all("needs" not in jidoka[g] for g in ("lint", "test", "extras")))
+check("jidoka: test keeps a sized runner to itself", jidoka["test"]["runs-on"][-1] == "ci-sized")
+check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")
+check("jidoka: lint runs on a heavy runner", jidoka["lint"]["runs-on"][-1] == "ci-heavy")
+# Nothing of the one gate it was is lost: the same steps, in the same order within each gate.
+was = [s["name"] for s in yaml.safe_load(subprocess.run(
+    ["git", "-C", root, "show", "origin/main:forgejo/repos.yml"], capture_output=True, text=True, check=True
+).stdout)["jidoka"]["gates"]["quality"]["steps"] if isinstance(s, dict)]
+now = [s["name"] for g in ("lint", "test", "extras") for s in table["jidoka"]["gates"][g]["steps"]
+       if isinstance(s, dict) and s["name"] != "Point at the runner's toolchain"]
+check("jidoka: every step the one gate ran, run once", sorted(now) == sorted(n for n in was if n != "Point at the runner's toolchain"))
+
+
+def gather_exit(job, results):
+    """The gathering step, run as the runner would, with the forge's results for its needs put in."""
+    step = job["steps"][0]
+    env = re.sub(r"\$\{\{ needs\.([a-z]+)\.result \}\}", lambda m: results[m.group(1)], step["env"]["RESULTS"])
+    return subprocess.run(["bash", "-e", "-c", step["run"]], env={"RESULTS": env, "PATH": os.environ["PATH"]},
+                          capture_output=True, text=True)
+
+
+green = {"lint": "success", "test": "success", "extras": "success"}
+check("jidoka: quality passes when every gate succeeded", gather_exit(gather, green).returncode == 0)
+for gate in green:
+    for result in ("failure", "cancelled", "skipped"):
+        ran = gather_exit(gather, {**green, gate: result})
+        check(f"jidoka: quality fails when {gate} ended {result}",
+              ran.returncode != 0 and f"the gate {gate} ended {result}" in ran.stdout)
+
+gathers = copy.deepcopy(table["jidoka"])
+for name, gathered, word in [
+    ("a gathering gate naming no gate", [], "gathers takes"),
+    ("a gathering gate naming a gate twice", ["lint", "lint"], "gathers takes"),
+    ("a gathering gate naming an unknown gate", ["lint", "nope"], "gathers takes"),
+    ("a gathering gate naming a gathering gate", ["lint", "quality"], "gathers takes"),
+    ("a gathering gate naming no list", "lint", "gathers takes"),
+]:
+    entry = copy.deepcopy(gathers)
+    entry["gates"]["quality"] = {"gathers": gathered}
+    refuses(name, "jidoka", entry, word)
+entry = copy.deepcopy(gathers)
+entry["gates"]["quality"]["steps"] = ["checkout"]
+refuses("a gathering gate with steps of its own", "jidoka", entry, "does not carry")
 
 # HL-798: a service ships as SERVICE_FILES, the model above split by trigger. The split must run the
 # same jobs as the model on every run, and leave no job holding a runner to skip itself on an event
