@@ -757,6 +757,7 @@ def gather_job(repo, gate_id, gate, gates):
 # trees come from git too: the forge's git/commits and git/trees answers give the commit's sha for its
 # tree's. The status is the combined one, the newest per context, so a re-run still pending is no pass.
 TESTED_TREE_JOB = "tree"
+EVENT_READ = re.compile(r"\bgithub\.|\bsecrets\.|\$\{?GITHUB_(?!(ENV|PATH|OUTPUT|STEP_SUMMARY)\b)")
 TESTED_TREE_IF = f"github.event_name == 'push' && {ON_MAIN}"
 TESTED_GATE_IF = f"!cancelled() && needs.{TESTED_TREE_JOB}.outputs.tested != 'true'"
 TESTED_TREE_PY = FORGE_API_PY + r'''
@@ -793,7 +794,9 @@ def tested_head():
     found = statuses[0]
     if found.get("status") != "success":
         return doubt(f"{context} ended {found.get('status')!r} on {head[:7]}")
-    # The forge's Actions write their statuses with no creator; a person's names who posted it.
+    # The forge's Actions write their statuses with no creator; a person's names who posted it. A run's
+    # own token may post one with none too, so this proves an Actions run of this repo wrote it: the
+    # same trust main's required check already gives the status.
     if found.get("creator"):
         return doubt(f"{context} on {head[:7]} was posted by a user, not by the forge's Actions")
     path = found.get("target_url") or ""
@@ -812,7 +815,9 @@ if found:
 # The step never fails: an error anywhere is one more doubt, and the gates run.
 TESTED_TREE_RUN = (
     "set -u\n"
-    'git init -q . && git fetch -q --depth=2 --filter=tree:0 "$REPO_URL" "$SHA" \\\n'
+    # Bounded, so a stalled fetch is a doubt and not a red job at the job's own timeout; the script's
+    # requests are bounded too (three tries of 60 s), all well inside the job's 5 minutes.
+    'git init -q . && timeout 60 git fetch -q --depth=2 --filter=tree:0 "$REPO_URL" "$SHA" \\\n'
     "  && python3 -I - <<'PY' || echo \"::warning::the tree check did not finish, so main runs its whole gate\"\n"
     + TESTED_TREE_PY.lstrip("\n") + "PY\n"
 )
@@ -852,8 +857,11 @@ def gate_jobs(repo, entry):
     if len(tested) > 1 or TESTED_TREE_JOB in gates:
         raise RenderError(f"{repo}: tested_tree is one gathering gate's, and no gate is named {TESTED_TREE_JOB}")
     gathered = gates[tested[0]]["gathers"]
-    # A gate that runs otherwise on a push than on a pull request passed nothing main would run.
-    if any("github.event" in yaml.safe_dump(gates[g]) or any(isinstance(s, dict) and "if" in s for s in gates[g]["steps"])
+    # A gate that runs otherwise on a push than on a pull request passed nothing main would run: no step
+    # `if`, and no reading of the run's context, a secret or GITHUB_* past the files a step writes to. The
+    # rendered checkout differs by event (a branch on main, a detached head on a pull request), which a
+    # gate that read its branch's name would see; none of these gates does.
+    if any(EVENT_READ.search(yaml.safe_dump(gates[g])) or any(isinstance(s, dict) and "if" in s for s in gates[g]["steps"])
            for g in gathered):
         raise RenderError(f"{repo}/{tested[0]}: tested_tree takes gates whose steps run alike on every event")
     for g in gathered:

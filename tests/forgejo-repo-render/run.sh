@@ -800,6 +800,7 @@ with tempfile.TemporaryDirectory() as tree_dir:
     src = f"{tree_dir}/src"
     os.mkdir(src)
     git_in(src, "init", "-q", "-b", "main")
+    git_in(src, "config", "uploadpack.allowFilter", "true")  # as the forge serves it: commits without their trees
     base = commit_file(src, "a", "1")
     git_in(src, "checkout", "-q", "-b", "pr")
     head = commit_file(src, "b", "2")
@@ -872,6 +873,14 @@ for name, mutate, word in (
      lambda e: e["gates"]["lint"]["steps"][-1].update({"if": "github.event_name == 'push'"}), "alike on every event"),
     ("tested_tree over a gate that reads the event",
      lambda e: e["gates"]["lint"]["steps"][-1].update(run="echo ${{ github.event_name }}"), "alike on every event"),
+    ("tested_tree over a gate that reads its ref in the shell",
+     lambda e: e["gates"]["lint"]["steps"][-1].update(run='[ "$GITHUB_REF" = refs/heads/main ] || exit 0'), "alike on every event"),
+    ("tested_tree over a gate that reads the base ref",
+     lambda e: e["gates"]["lint"]["steps"][-1].update(run="echo ${GITHUB_BASE_REF}"), "alike on every event"),
+    ("tested_tree over a gate whose env reads the ref",
+     lambda e: e["gates"]["lint"].update(env={"R": "${{ github.ref }}"}), "alike on every event"),
+    ("tested_tree over a gate that reads a secret",
+     lambda e: e["gates"]["lint"]["steps"][-1].update(run="echo ${{ secrets.X }}"), "alike on every event"),
 ):
     entry = copy.deepcopy(table["jidoka"])
     mutate(entry)
