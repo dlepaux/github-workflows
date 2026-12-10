@@ -852,6 +852,10 @@ if found:
 '''
 # The step never fails: an error anywhere is one more doubt, and the gates run.
 TESTED_TREE_RUN = (
+    # Rendered into the workflow, where the YAML keeps no comment: the trade-off is said where it is made.
+    "# A yes skips main's gates, so a check whose answer depends on the day and not the tree (cargo deny's\n"
+    "# advisories) is not asked again on main: an advisory published since the pull request's run is first\n"
+    "# seen by the next run that runs the gate (HL-1259).\n"
     "set -u\n"
     # A workspace that holds anything is not this run's alone: what git finds there is no proof.
     '[ -z "$(ls -A)" ] || { echo "::notice::the workspace is not empty, so main runs its whole gate"; exit 0; }\n'
