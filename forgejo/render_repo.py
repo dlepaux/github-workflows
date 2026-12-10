@@ -54,7 +54,11 @@ BUILD_IMAGE = ".forgejo/build-image.sh"
 # job that keeps a Pi 5's cores to itself (about 3.4 of 4, HL-1066): arm64 only, one per runner, and
 # srv-core refuses it, so two of them never share three CI cores (HL-1225). browser is a heavy job on the
 # clients that carry a browser's system libraries (HL-927), which srv-core and srv-apps refuse (HL-974).
-CLASSES = ("heavy", "medium", "large", "sized", "browser")
+# sized-any is sized on either arch (HL-1257): its label names no arch, so it runs on the Pis' sized
+# runners first and overflows to srv-compute's x64 when both hold one. Only a gate whose work passes on
+# both arches may take it, and homelab binds the label to the repos that opted in.
+CLASSES = ("heavy", "medium", "large", "sized", "browser", "sized-any")
+ARCHLESS_CLASSES = ("sized-any",)
 GATE_REQUIRED = {"class", "timeout", "steps"}
 GATE_KEYS = GATE_REQUIRED | {"env"}
 FAMILY_KEYS = {
@@ -662,6 +666,8 @@ esac
 def runs_on(job_class, arch="arm64"):
     if job_class not in CLASSES:
         raise RenderError(f"unknown job class {job_class}")
+    if job_class in ARCHLESS_CLASSES:
+        return ["self-hosted", f"ci-{job_class}"]
     return ["self-hosted", arch, f"ci-{job_class}"]
 
 

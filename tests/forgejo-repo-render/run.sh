@@ -652,6 +652,13 @@ for job_class in ("heavy", "medium", "large", "sized", "browser"):
     gate["class"] = job_class
     job = rr.gate_job(service, gate_id, gate)
     check(f"a {job_class} gate runs on ci-{job_class}", job["runs-on"] == ["self-hosted", "arm64", f"ci-{job_class}"])
+# HL-1257: a sized-any gate names no arch, so a sized runner of either arch, srv-compute's included, takes it.
+entry = copy.deepcopy(table[service])
+gate_id, gate = next(iter(entry["gates"].items()))
+gate["class"] = "sized-any"
+check("a sized-any gate runs on ci-sized-any and names no arch",
+      rr.gate_job(service, gate_id, gate)["runs-on"] == ["self-hosted", "ci-sized-any"])
+check("an arch passed to sized-any is not offered", rr.runs_on("sized-any", "x64") == ["self-hosted", "ci-sized-any"])
 
 # HL-1252: gates side by side, gathered under the one name a branch rule and a deploy read. A gate whose
 # need did not succeed is skipped, and a skipped job's status may pass a required check, so the gathering
@@ -665,7 +672,8 @@ check("jidoka: quality runs nothing of the repo's", checkouts(gather) == [] and 
 check("jidoka: the image needs quality alone", jidoka["image"]["needs"] == "quality")
 check("jidoka: the sandbox needs quality alone", jidoka["sandbox"]["needs"] == "quality")
 check("jidoka: lint, test and extras run side by side", all("needs" not in jidoka[g] for g in ("lint", "test", "extras")))
-check("jidoka: test keeps a sized runner to itself", jidoka["test"]["runs-on"][-1] == "ci-sized")
+check("jidoka: test keeps a sized runner to itself, on either arch (HL-1257)",
+      jidoka["test"]["runs-on"] == ["self-hosted", "ci-sized-any"])
 check("jidoka: test builds with line tables only (HL-1253)",
       jidoka["test"].get("env") == {"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"})
 check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")

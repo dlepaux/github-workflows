@@ -820,7 +820,9 @@ jidoka:
       - name: Dependencies
         run: cargo deny check
     test:
-      class: sized
+      # Either arch (HL-1257, David: "Yes, go for the srv-compute overflow"): the Pis' sized runners
+      # first, srv-compute's x64 once both hold one.
+      class: sized-any
       timeout: 40
       # Line tables only (HL-1253): full debuginfo filled ci-sized's 3G and swapped 1.4G at link in run 153,
       # and this gate is the run's critical path. Backtraces keep their files and lines.
