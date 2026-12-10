@@ -712,26 +712,154 @@ exit "$failed"
 
 
 def gather_job(repo, gate_id, gate, gates):
-    """A gate that runs nothing of its own: it passes when each gate it gathers succeeded."""
-    checked_keys(f"{repo}/{gate_id}", gate, {"gathers"}, {"gathers"})
+    """A gate that runs nothing of its own: it passes when each gate it gathers succeeded, or, with
+    tested_tree, when main's tree is a pull request head's whose gate already passed (HL-1259)."""
+    checked_keys(f"{repo}/{gate_id}", gate, {"gathers", "tested_tree"}, {"gathers"})
     gathered = gate["gathers"]
     if (not isinstance(gathered, list) or not gathered or len(set(gathered)) != len(gathered)
             or any(g not in gates or "gathers" in gates[g] for g in gathered)):
         raise RenderError(f"{repo}/{gate_id}: gathers takes a list of the repo's other gates, each once")
+    if gate.get("tested_tree", False) not in (True, False):
+        raise RenderError(f"{repo}/{gate_id}: tested_tree is true or false")
     results = " ".join(f"{g}=${{{{ needs.{g}.result }}}}" for g in gathered)
+    step = {"name": "Every gate succeeded", "env": {"RESULTS": results}, "run": GATHER_RUN}
+    needs = list(gathered)
+    if gate.get("tested_tree"):
+        needs = [TESTED_TREE_JOB, *needs]
+        step["env"] = {
+            # A tree job that failed or was skipped vouches for nothing, whatever its outputs say.
+            "TESTED": f"${{{{ needs.{TESTED_TREE_JOB}.result == 'success' && needs.{TESTED_TREE_JOB}.outputs.tested || '' }}}}",
+            "TESTED_RUN": f"${{{{ needs.{TESTED_TREE_JOB}.outputs.run }}}}",
+            **step["env"],
+        }
+        step["run"] = GATHER_RUN.replace("failed=0\n", TESTED_GATHER_PASS + "failed=0\n", 1)
     return {
-        "needs": needing(list(gathered)),
+        "needs": needing(needs),
         "if": "always()",
         "runs-on": runs_on("medium"),
         "timeout-minutes": 5,
-        "steps": [{"name": "Every gate succeeded", "env": {"RESULTS": results}, "run": GATHER_RUN}],
+        "steps": [step],
+    }
+
+
+# HL-1259 (David: "Yes, skip main's gate with the tree check"). A merge to main whose tree is, byte for
+# byte, the pull request head's tested nothing new: that head's run passed the same gates, of the same
+# workflow file, as the tree holds it. So a push to main first asks whether its tree is a head's whose
+# gathering gate passed in its pull request run, and its gates run only when the answer is not a sure
+# yes. Forgejo 17 evaluates a job's `if` on the server once its needs are done (job_emitter.go's
+# prepareJobForEmitting), so a skipped gate takes no runner. The tree job's own `if` skips it on a pull
+# request and a dispatch, where every gate runs.
+#
+# Every doubt runs the full gate: a fetch, an API answer or a status the check cannot read, a merge of
+# more than two parents, a tree that differs, a gate that did not pass or whose status the forge's own
+# Actions did not write. The head is the merge's second parent, or the pushed commit itself when the
+# merge was a fast-forward; git says which, since the run's token reads no pull request (HL-1221). The
+# trees come from git too: the forge's git/commits and git/trees answers give the commit's sha for its
+# tree's. The status is the combined one, the newest per context, so a re-run still pending is no pass.
+TESTED_TREE_JOB = "tree"
+TESTED_TREE_IF = f"github.event_name == 'push' && {ON_MAIN}"
+TESTED_GATE_IF = f"!cancelled() && needs.{TESTED_TREE_JOB}.outputs.tested != 'true'"
+TESTED_TREE_PY = FORGE_API_PY + r'''
+import subprocess
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def doubt(reason):
+    print(f"::notice::{reason}, so main runs its whole gate")
+
+
+def tested_head():
+    """(the pull request run's link, the head) when main's tree is a head's whose gate passed, else None."""
+    sha, context = os.environ["SHA"], os.environ["CONTEXT"]
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return doubt(f"the run's commit {sha!r} is no sha")
+    parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+    if len(parents) > 2:
+        return doubt(f"{sha[:7]} merges {len(parents)} parents")
+    head = parents[1] if len(parents) == 2 else sha
+    tree, head_tree = git("rev-parse", f"{sha}^{{tree}}"), git("rev-parse", f"{head}^{{tree}}")
+    if tree != head_tree:
+        return doubt(f"{sha[:7]}'s tree is not its head {head[:7]}'s")
+    status, _, body = forge_api(f"commits/{head}/status?limit=50")
+    if status != 200:
+        return doubt(f"the forge did not tell {head[:7]}'s statuses (HTTP {status})")
+    statuses = [s for s in json.loads(body).get("statuses") or []
+                if isinstance(s, dict) and s.get("context") == context]
+    if len(statuses) != 1:
+        return doubt(f"{head[:7]} has {len(statuses)} statuses named {context!r}")
+    found = statuses[0]
+    if found.get("status") != "success":
+        return doubt(f"{context} ended {found.get('status')!r} on {head[:7]}")
+    # The forge's Actions write their statuses with no creator; a person's names who posted it.
+    if found.get("creator"):
+        return doubt(f"{context} on {head[:7]} was posted by a user, not by the forge's Actions")
+    path = found.get("target_url") or ""
+    if not re.fullmatch(rf"/{re.escape(os.environ['GITHUB_REPOSITORY'])}/actions/runs/[0-9]+/jobs/[0-9]+", path):
+        return doubt(f"{context} on {head[:7]} links {path!r}, no run of this repo")
+    return os.environ["GITHUB_SERVER_URL"].rstrip("/") + path, head
+
+
+found = tested_head()
+if found:
+    link, head = found
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        out.write(f"tested=true\nrun={link}\n")
+    print(f"{os.environ['SHA'][:7]}'s tree is {head[:7]}'s, whose {os.environ['CONTEXT']} passed: {link}")
+'''
+# The step never fails: an error anywhere is one more doubt, and the gates run.
+TESTED_TREE_RUN = (
+    "set -u\n"
+    'git init -q . && git fetch -q --depth=2 --filter=tree:0 "$REPO_URL" "$SHA" \\\n'
+    "  && python3 -I - <<'PY' || echo \"::warning::the tree check did not finish, so main runs its whole gate\"\n"
+    + TESTED_TREE_PY.lstrip("\n") + "PY\n"
+)
+TESTED_GATHER_PASS = """if [ "$TESTED" = true ]; then
+  echo "This tree passed its gate in its pull request's run, $TESTED_RUN, so main did not run it again (HL-1259)"
+  exit 0
+fi
+"""
+
+
+def tested_tree_job(context):
+    return {
+        "if": TESTED_TREE_IF,
+        "runs-on": runs_on("medium"),
+        "timeout-minutes": 5,
+        "outputs": {"tested": "${{ steps.tree.outputs.tested }}", "run": "${{ steps.tree.outputs.run }}"},
+        "steps": [{
+            "name": "Is this tree a tested pull request head's",
+            "id": "tree",
+            "env": {**GIT_AUTH, "REPO_URL": CHECKOUT["env"]["REPO_URL"], "SHA": "${{ github.sha }}",
+                    "RUN_TOKEN": "${{ github.token }}", "CONTEXT": context},
+            "run": TESTED_TREE_RUN,
+        }],
     }
 
 
 def gate_jobs(repo, entry):
     gates = entry.get("gates", {})
-    return {g: gather_job(repo, g, spec, gates) if isinstance(spec, dict) and "gathers" in spec
+    jobs = {g: gather_job(repo, g, spec, gates) if isinstance(spec, dict) and "gathers" in spec
             else gate_job(repo, g, spec) for g, spec in gates.items()}
+    tested = [g for g, spec in gates.items() if isinstance(spec, dict) and spec.get("tested_tree")]
+    if not tested:
+        return jobs
+    # The status it trusts is named after the workflow, which is "CI" in the image family.
+    if entry.get("family") != "image":
+        raise RenderError(f"{repo}: tested_tree is the image family's alone")
+    if len(tested) > 1 or TESTED_TREE_JOB in gates:
+        raise RenderError(f"{repo}: tested_tree is one gathering gate's, and no gate is named {TESTED_TREE_JOB}")
+    gathered = gates[tested[0]]["gathers"]
+    # A gate that runs otherwise on a push than on a pull request passed nothing main would run.
+    if any("github.event" in yaml.safe_dump(gates[g]) or any(isinstance(s, dict) and "if" in s for s in gates[g]["steps"])
+           for g in gathered):
+        raise RenderError(f"{repo}/{tested[0]}: tested_tree takes gates whose steps run alike on every event")
+    for g in gathered:
+        jobs[g] = {"needs": TESTED_TREE_JOB,
+                   "if": TESTED_GATE_IF, **jobs[g]}
+    return {TESTED_TREE_JOB: tested_tree_job(f"CI / {tested[0]} (pull_request)"), **jobs}
 
 
 def gate_ends(gates):

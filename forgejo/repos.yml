@@ -863,6 +863,8 @@ jidoka:
           cargo test --locked -p jidoka-server --test browser -- --ignored --exact the_pages_four_checks_in_a_real_browser
     quality:
       gathers: [lint, test, extras]
+      # HL-1259: a merge whose tree is its pull request head's runs none of the three again on main.
+      tested_tree: true
   image_timeout: 45
   # The executor's sandbox images (JID-61), built beside the server's on every push to main and not on a
   # pull request: build-image.sh sandbox publishes $IMAGE-sbx-runner, -sbx-runner-ca (jidoka.lab's CA

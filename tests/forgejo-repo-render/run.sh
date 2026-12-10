@@ -48,7 +48,8 @@ def work(job):
 
 
 def checkouts(job):
-    return [s for s in job["steps"] if "git init" in (s.get("run") or "")]
+    """The steps that check the repo out. The tree check's fetch reads commits only (HL-1259)."""
+    return [s for s in job["steps"] if "git init" in (s.get("run") or "") and s.get("id") != "tree"]
 
 
 def ends(entry):
@@ -58,6 +59,9 @@ def ends(entry):
 
 
 rendered = {r: yaml.safe_load(rr.render_repo(r, e, DEPLOY)) for r, e in table.items()}
+# The gates a tree check vouches for, by repo (HL-1259).
+TESTED_GATES = {r: set(spec["gathers"]) for r, e in table.items() for spec in e.get("gates", {}).values()
+                if isinstance(spec, dict) and spec.get("tested_tree")}
 
 for repo, wf in rendered.items():
     for job_id, job in wf["jobs"].items():
@@ -73,6 +77,10 @@ for repo, wf in rendered.items():
                   re.search(r'^git checkout -q (--detach|-B main) "\$SHA"$', step["run"], re.M) is not None)
             check(f"{where} proves HEAD is it", 'test "$(git rev-parse HEAD)" = "$SHA"' in step["run"])
         check(f"{repo}/{job_id} has a timeout", "timeout-minutes" in job)
+        # Forgejo 17 evaluates a job's `if` on the server, skipping a false one without a runner, unless
+        # it reads env or secrets, which only a runner has (homelab docs/ci-capacity.md, HL-1259).
+        check(f"{repo}/{job_id}: its condition is the server's to evaluate",
+              not re.search(r"\b(env|secrets)\.", str(job.get("if", ""))))
     check(f"{repo} mails a failed run", wf.get("enable-email-notifications") is True)
     check(f"{repo}: every `checkout` placeholder was replaced",
           "checkout" not in [s for j in wf["jobs"].values() for s in j["steps"]])
@@ -183,8 +191,12 @@ for repo, wf in rendered.items():
             # HUB_SOURCES_READ_TOKEN is read:repository on the hub's sources alone (homelab HL-947).
             # A gathering gate's one condition is always(), so a red gate it gathers fails it (HL-1252).
             gathering = "gathers" in table[repo].get("gates", {}).get(job_id, {})
+            # HL-1259: the tree job runs on main's push alone, and the gates it vouches for skip on its yes.
+            tested = TESTED_GATES.get(repo, set())
+            want_if = ("always()" if gathering else rr.TESTED_TREE_IF if job_id == rr.TESTED_TREE_JOB
+                       else rr.TESTED_GATE_IF if job_id in tested else None)
             check(f"{repo}/{job_id}: a gate holds no write secret",
-                  job.get("if") == ("always()" if gathering else None)
+                  job.get("if") == want_if
                   and names <= {"NPM_TOKEN", "FORGE_PACKAGE_READ_TOKEN", "HUB_SOURCES_READ_TOKEN"})
 
 # A site builds on a pull request and publishes on main only: the key sits on the guarded step, and
@@ -666,12 +678,13 @@ check("an arch passed to sized-any is not offered", rr.runs_on("sized-any", "x64
 # gate each fail it, as its own step decides with the forge's results put in.
 jidoka = rendered["jidoka"]["jobs"]
 gather = jidoka["quality"]
-check("jidoka: quality gathers lint, test and extras", gather["needs"] == ["lint", "test", "extras"])
+check("jidoka: quality gathers lint, test and extras, past the tree check", gather["needs"] == ["tree", "lint", "test", "extras"])
 check("jidoka: quality always runs", gather["if"] == "always()")
 check("jidoka: quality runs nothing of the repo's", checkouts(gather) == [] and len(gather["steps"]) == 1)
 check("jidoka: the image needs quality alone", jidoka["image"]["needs"] == "quality")
 check("jidoka: the sandbox needs quality alone", jidoka["sandbox"]["needs"] == "quality")
-check("jidoka: lint, test and extras run side by side", all("needs" not in jidoka[g] for g in ("lint", "test", "extras")))
+check("jidoka: lint, test and extras run side by side, each past the tree check alone",
+      all(jidoka[g]["needs"] == "tree" for g in ("lint", "test", "extras")))
 check("jidoka: test keeps a sized runner to itself, on either arch (HL-1257)",
       jidoka["test"]["runs-on"] == ["self-hosted", "ci-sized-any"])
 check("jidoka: test builds with line tables only (HL-1253)",
@@ -694,7 +707,7 @@ def gather_exit(job, results):
     """The gathering step, run as the runner would, with the forge's results for its needs put in."""
     step = job["steps"][0]
     env = re.sub(r"\$\{\{ needs\.([a-z]+)\.result \}\}", lambda m: results[m.group(1)], step["env"]["RESULTS"])
-    return subprocess.run(["bash", "-e", "-c", step["run"]], env={"RESULTS": env, "PATH": os.environ["PATH"]},
+    return subprocess.run(["bash", "-e", "-c", step["run"]], env={"RESULTS": env, "TESTED": "", "PATH": os.environ["PATH"]},
                           capture_output=True, text=True)
 
 
@@ -705,6 +718,174 @@ for gate in green:
         ran = gather_exit(gather, {**green, gate: result})
         check(f"jidoka: quality fails when {gate} ended {result}",
               ran.returncode != 0 and f"the gate {gate} ended {result}" in ran.stdout)
+
+# HL-1259: a push to main whose tree is a pull request head's whose quality passed runs no gate again.
+# Forgejo 17 evaluates a job's `if` on the server once its needs are done (job_emitter.go), so the tree
+# job skips itself on a pull request and a dispatch, and a gate it vouches for skips without a runner.
+tree = jidoka["tree"]
+check("jidoka: the tree check runs on a push to main alone", tree["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+check("jidoka: the tree check takes a light runner, briefly", tree["runs-on"] == ["self-hosted", "arm64", "ci-medium"]
+      and tree["timeout-minutes"] == 5)
+check("jidoka: the tree check needs nothing, so it starts the run", "needs" not in tree)
+check("jidoka: a gate skips only on the tree check's yes",
+      all(jidoka[g]["if"] == "!cancelled() && needs.tree.outputs.tested != 'true'" for g in ("lint", "test", "extras")))
+tree_step = tree["steps"][0]
+check("jidoka: the tree check trusts quality's pull request status alone",
+      tree_step["env"]["CONTEXT"] == "CI / quality (pull_request)")
+check("jidoka: the tree check reads with the run's own token, which holds no write secret",
+      tree_step["env"]["RUN_TOKEN"] == "${{ github.token }}" and "secrets." not in yaml.safe_dump(tree))
+check("jidoka: quality trusts a yes only from a tree check that succeeded",
+      gather["steps"][0]["env"]["TESTED"] == "${{ needs.tree.result == 'success' && needs.tree.outputs.tested || '' }}")
+
+
+def tested_gather_exit(job, results, tested):
+    step = job["steps"][0]
+    env = re.sub(r"\$\{\{ needs\.([a-z]+)\.result \}\}", lambda m: results[m.group(1)], step["env"]["RESULTS"])
+    return subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True, env={
+        "RESULTS": env, "TESTED": tested, "TESTED_RUN": "https://forge.test/dlepaux/x/actions/runs/7/jobs/3",
+        "PATH": os.environ["PATH"]})
+
+
+skipped = {"lint": "skipped", "test": "skipped", "extras": "skipped"}
+ran = tested_gather_exit(gather, skipped, "true")
+check("jidoka: quality passes on a tested tree, naming the run that tested it",
+      ran.returncode == 0 and "actions/runs/7/jobs/3" in ran.stdout)
+check("jidoka: quality fails skipped gates with no yes", tested_gather_exit(gather, skipped, "").returncode != 0)
+check("jidoka: quality takes no yes but `true`", tested_gather_exit(gather, skipped, "True").returncode != 0)
+check("jidoka: quality fails a red gate with no yes", tested_gather_exit(gather, {**green, "lint": "failure"}, "").returncode != 0)
+
+
+def git_in(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True,
+                          env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                               "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}).stdout.strip()
+
+
+def commit_file(repo, name, text):
+    with open(f"{repo}/{name}", "w") as f:
+        f.write(text)
+    git_in(repo, "add", name)
+    git_in(repo, "commit", "-q", "-m", name)
+    return git_in(repo, "rev-parse", "HEAD")
+
+
+import http.server, json as _tjson, threading
+
+
+class FakeStatuses(http.server.BaseHTTPRequestHandler):
+    """The forge's combined status, per commit: (HTTP status, the statuses it lists)."""
+    answers, asked = {}, []
+
+    def do_GET(self):
+        FakeStatuses.asked.append((self.path, self.headers.get("Authorization")))
+        m = re.fullmatch(r"/api/v1/repos/dlepaux/x/commits/([0-9a-f]{40})/status\?limit=50", self.path)
+        code, statuses = FakeStatuses.answers.get(m and m.group(1), (404, []))
+        if self.headers.get("Authorization") != "token run-token":
+            code = 401
+        body = _tjson.dumps({"state": "success", "statuses": statuses}).encode()
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def status(context="CI / quality (pull_request)", state="success", creator=None,
+           url="/dlepaux/x/actions/runs/7/jobs/3"):
+    return {"context": context, "status": state, "creator": creator, "target_url": url}
+
+
+with tempfile.TemporaryDirectory() as tree_dir:
+    src = f"{tree_dir}/src"
+    os.mkdir(src)
+    git_in(src, "init", "-q", "-b", "main")
+    base = commit_file(src, "a", "1")
+    git_in(src, "checkout", "-q", "-b", "pr")
+    head = commit_file(src, "b", "2")
+    git_in(src, "checkout", "-q", "main")
+    git_in(src, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    merge = git_in(src, "rev-parse", "HEAD")  # main had not moved: the merge's tree is the head's
+    git_in(src, "checkout", "-q", "-b", "moved", base)
+    commit_file(src, "c", "3")
+    git_in(src, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    moved = git_in(src, "rev-parse", "HEAD")  # main had moved: the merge holds a tree no run tested
+    git_in(src, "checkout", "-q", "-b", "o1", base)
+    o1 = commit_file(src, "d", "4")
+    git_in(src, "checkout", "-q", "-b", "o2", base)
+    commit_file(src, "e", "5")
+    git_in(src, "merge", "-q", "--no-ff", "-m", "octopus", "o1", "pr")
+    octopus = git_in(src, "rev-parse", "HEAD")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeStatuses)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    api = f"http://127.0.0.1:{server.server_address[1]}/api/v1"
+
+    def tree_check(sha, answers, repo_url=f"file://{src}"):
+        FakeStatuses.answers, FakeStatuses.asked = answers, []
+        work = tempfile.mkdtemp(dir=tree_dir)
+        out = f"{work}.out"
+        open(out, "w").close()
+        done = subprocess.run(["bash", "-e", "-c", tree_step["run"]], cwd=work, capture_output=True, text=True, env={
+            "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "0",
+            "REPO_URL": repo_url, "SHA": sha, "RUN_TOKEN": "run-token", "CONTEXT": "CI / quality (pull_request)",
+            "GITHUB_OUTPUT": out, "GITHUB_API_URL": api, "GITHUB_REPOSITORY": "dlepaux/x",
+            "GITHUB_SERVER_URL": "https://forge.test/"})
+        return done, open(out).read()
+
+    yes = "tested=true\nrun=https://forge.test/dlepaux/x/actions/runs/7/jobs/3\n"
+    done, said = tree_check(merge, {head: (200, [status(), status("CI / lint (pull_request)")])})
+    check("tree: a merge whose tree is its tested head's says yes, with the run that tested it",
+          done.returncode == 0 and said == yes)
+    check("tree: it asks the head's statuses, with the run's own token",
+          FakeStatuses.asked == [(f"/api/v1/repos/dlepaux/x/commits/{head}/status?limit=50", "token run-token")])
+    done, said = tree_check(head, {head: (200, [status()])})
+    check("tree: a fast-forward to a tested head says yes", done.returncode == 0 and said == yes)
+    for name, sha, answers in (
+        ("a merge past a moved main", moved, {head: (200, [status()])}),
+        ("a merge of three parents", octopus, {head: (200, [status()]), o1: (200, [status()])}),
+    ):
+        done, said = tree_check(sha, answers)
+        check(f"tree: {name} says no, asking the forge nothing", done.returncode == 0 and said == "" and FakeStatuses.asked == []
+              and "runs its whole gate" in done.stdout)
+    for name, answers in (
+        ("a head whose quality is pending", {head: (200, [status(state="pending")])}),
+        ("a head whose quality failed", {head: (200, [status(state="failure")])}),
+        ("a head whose quality a user posted", {head: (200, [status(creator={"login": "dlepaux"})])}),
+        ("a head whose quality links another repo's run", {head: (200, [status(url="/dlepaux/y/actions/runs/7/jobs/3")])}),
+        ("a head whose quality links no run", {head: (200, [status(url="https://evil.test/dlepaux/x/actions/runs/7/jobs/3")])}),
+        ("a head with no quality status", {head: (200, [status("CI / lint (pull_request)")])}),
+        ("a head whose quality status is twice", {head: (200, [status(), status()])}),
+        ("a head with quality on a push alone", {head: (200, [status("CI / quality (push)")])}),
+        ("a head the forge tells nothing of", {head: (404, [])}),
+    ):
+        done, said = tree_check(merge, answers)
+        check(f"tree: {name} says no, and the step passes", done.returncode == 0 and said == "")
+    done, said = tree_check(merge, {head: (200, [status()])}, repo_url=f"file://{tree_dir}/nowhere")
+    check("tree: a fetch that fails says no, and the step passes",
+          done.returncode == 0 and said == "" and "did not finish" in done.stdout)
+    server.shutdown()
+
+for name, mutate, word in (
+    ("tested_tree that is not true or false", lambda e: e["gates"]["quality"].update(tested_tree="yes"), "true or false"),
+    ("tested_tree past a gate named tree", lambda e: e["gates"].update(tree=copy.deepcopy(e["gates"]["lint"])), "named tree"),
+    ("tested_tree over a gate whose step runs by event",
+     lambda e: e["gates"]["lint"]["steps"][-1].update({"if": "github.event_name == 'push'"}), "alike on every event"),
+    ("tested_tree over a gate that reads the event",
+     lambda e: e["gates"]["lint"]["steps"][-1].update(run="echo ${{ github.event_name }}"), "alike on every event"),
+):
+    entry = copy.deepcopy(table["jidoka"])
+    mutate(entry)
+    refuses(name, "jidoka", entry, word)
+entry = copy.deepcopy(table["jidoka"])
+entry["family"] = "verify"
+for key in set(entry) - rr.FAMILY_KEYS["verify"]:
+    entry.pop(key)
+refuses("tested_tree outside the image family", "jidoka", entry, "image family's alone")
+entry = copy.deepcopy(table["jidoka"])
+entry["gates"]["quality"].pop("tested_tree")
+plain_jobs = yaml.safe_load(rr.render_repo("jidoka", entry, DEPLOY))["jobs"]
+check("jidoka: without tested_tree, no tree check and the gates need nothing",
+      "tree" not in plain_jobs and all("needs" not in plain_jobs[g] for g in ("lint", "test", "extras")))
 
 gathers = copy.deepcopy(table["jidoka"])
 for name, gathered, word in [
@@ -726,6 +907,8 @@ refuses("a gathering gate with steps of its own", "jidoka", entry, "does not car
 # its file already rules out. Forgejo 15.0.11's rule (services/actions/job_emitter.go): a job with
 # an `if:` always goes to a runner, which evaluates it; a job with none runs when every need succeeded
 # and is skipped by the server otherwise. A condition with no status function is success() && it.
+# Forgejo 17 evaluates the `if` on the server too (HL-1259), so `wasted` now counts the runners 15
+# would have taken; the split's reason is gone but its runs must still match the model's.
 import itertools
 import schedule
 
@@ -744,7 +927,11 @@ def evaluate(expr, event, ref, needs, results, versions, latests=None):
     py = re.sub(r"needs\.([a-z0-9-]+)\.result", lambda m: need(m, results.get), expr)
     py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.version", lambda m: need(m, lambda j: versions.get(j, "")), py)
     py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.latest", lambda m: need(m, lambda j: (latests or {}).get(j, "")), py)
+    # HL-1259's tree check: what it answered, when it succeeded; a skipped job has no outputs.
+    py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.tested",
+                lambda m: need(m, lambda j: TREE_SAYS if results.get(j) == "success" else ""), py)
     for word, value in (("github.event_name", repr(event)), ("github.ref", repr(ref)), ("always()", "True"),
+                        ("!cancelled()", "True"), ("!=", " != "),
                         ("&&", " and "), ("||", " or ")):
         py = py.replace(word, value)
     return eval(py, {"__builtins__": {}})
@@ -763,7 +950,8 @@ def run(wf, event, ref, outcome):
             runs = green
         else:
             value = evaluate(job["if"], event, ref, needs, results, versions, latests)
-            runs = value if "always()" in job["if"] else green and value
+            # A status function lifts the rule that every need succeeded; no run here is cancelled.
+            runs = value if "always()" in job["if"] or "cancelled()" in job["if"] else green and value
             if not runs:
                 wasted.add(job_id)
         # A third value is the build's `latest` output: "false" when its branch had moved on (HL-1221).
@@ -776,6 +964,7 @@ def run(wf, event, ref, outcome):
     return results, wasted
 
 
+TREE_SAYS = ""  # The tree check's answer in every run below but its own cases' (HL-1259).
 RUNS = (("push", "refs/heads/main"), ("pull_request", "refs/pull/7/head"), ("schedule", "main"),
         ("workflow_dispatch", "refs/heads/main"), ("workflow_dispatch", "refs/heads/forge-ci"))
 OUTCOMES = list(itertools.product(("success", "failure"), (("success", "1.2.3"), ("success", ""), ("failure", "")),
@@ -1053,7 +1242,8 @@ for (repo, events), text in forge_renders.items():
     # RUNS' one push is to main, which holds only while the trigger takes no other branch: a branch's
     # push would read the token empty, and an image on every push would then fail its login there.
     check(f"{where}: a push runs on main only", "push" not in wf["on"] or wf["on"]["push"] == {"branches": ["main"]})
-    gates = [j for j in wf["jobs"] if "if" not in wf["jobs"][j] and not needs_of(wf["jobs"][j])]
+    gates = [j for j in wf["jobs"] if ("if" not in wf["jobs"][j] and not needs_of(wf["jobs"][j]))
+             or wf["jobs"][j].get("if") == rr.TESTED_GATE_IF]
     holding = [(j, s) for name in TOKENS for j, s in token_steps(wf, name)]
     wrong = []
     for (event, ref), (gate, release, build) in itertools.product(RUNS, OUTCOMES):
@@ -1071,6 +1261,22 @@ for (repo, events), text in forge_renders.items():
                              f"PUBLISH={publish}, reads {reads}")
     check(f"{where}: a job that runs finds its token set exactly when it may publish"
           + (f" ({len(wrong)} runs, first: {wrong[0]})" if wrong else ""), not wrong)
+
+# HL-1259 through the simulator: on the tree check's yes main runs no gate and still builds and
+# deploys; on its no, or where it is skipped, every gate runs.
+jidoka_wf = yaml.safe_load(forge_renders[next(k for k in forge_renders if k[0] == "jidoka")])
+for says, event, ref, gates_run in (("true", "push", "refs/heads/main", False), ("", "push", "refs/heads/main", True),
+                                    ("true", "pull_request", "refs/pull/7/head", True),
+                                    ("true", "workflow_dispatch", "refs/heads/main", True)):
+    TREE_SAYS = says
+    results, _ = run(jidoka_wf, event, ref, outcome_of([], "success", ("success", ""), "success"))
+    check(f"jidoka: on {event} with the tree check saying {says or 'no'}, the gates {'run' if gates_run else 'skip'}",
+          all((results[g] == "success") is gates_run for g in ("lint", "test", "extras"))
+          and results["tree"] == ("success" if event == "push" else "skipped") and results["quality"] == "success")
+    if event == "push":
+        check(f"jidoka: on a push with the tree check saying {says or 'no'}, main still builds and deploys",
+              results["image"] == "success" and results["deploy"] == "success")
+TREE_SAYS = ""
 
 # The forge's leg and merge against a stub docker that logs each call, takes a login only with the
 # token on stdin and into the script's own config, and answers `manifest inspect` as the registry
