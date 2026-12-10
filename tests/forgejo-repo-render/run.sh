@@ -773,16 +773,24 @@ import http.server, json as _tjson, threading
 
 
 class FakeStatuses(http.server.BaseHTTPRequestHandler):
-    """The forge's combined status, per commit: (HTTP status, the statuses it lists)."""
-    answers, asked = {}, []
+    """The forge's combined status, per commit: (HTTP status, the statuses it lists); and its pull
+    request runs, per commit: (HTTP status, the runs it lists)."""
+    answers, runs, asked = {}, {}, []
 
     def do_GET(self):
         FakeStatuses.asked.append((self.path, self.headers.get("Authorization")))
         m = re.fullmatch(r"/api/v1/repos/dlepaux/x/commits/([0-9a-f]{40})/status\?limit=50", self.path)
-        code, statuses = FakeStatuses.answers.get(m and m.group(1), (404, []))
+        r = re.fullmatch(r"/api/v1/repos/dlepaux/x/actions/runs\?event=pull_request&head_sha=([0-9a-f]{40})&limit=50",
+                         self.path)
+        if r:
+            code, runs = FakeStatuses.runs.get(r.group(1), (404, []))
+            body = {"total_count": len(runs), "workflow_runs": runs}
+        else:
+            code, statuses = FakeStatuses.answers.get(m and m.group(1), (404, []))
+            body = {"state": "success", "statuses": statuses}
         if self.headers.get("Authorization") != "token run-token":
             code = 401
-        body = _tjson.dumps({"state": "success", "statuses": statuses}).encode()
+        body = _tjson.dumps(body).encode()
         self.send_response(code)
         self.end_headers()
         self.wfile.write(body)
@@ -794,6 +802,10 @@ class FakeStatuses(http.server.BaseHTTPRequestHandler):
 def status(context="CI / quality (pull_request)", state="success", creator=None,
            url="/dlepaux/x/actions/runs/7/jobs/3"):
     return {"context": context, "status": state, "creator": creator, "target_url": url}
+
+
+def run(sha, number=7, state="success", event="pull_request"):
+    return {"id": 20000 + number, "index_in_repo": number, "event": event, "commit_sha": sha, "status": state}
 
 
 with tempfile.TemporaryDirectory() as tree_dir:
@@ -821,14 +833,18 @@ with tempfile.TemporaryDirectory() as tree_dir:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     api = f"http://127.0.0.1:{server.server_address[1]}/api/v1"
 
-    def tree_check(sha, answers, repo_url=f"file://{src}"):
+    def tree_check(sha, answers, repo_url=f"file://{src}", runs=None, seed=False, token="run-token"):
+        """By default each commit the statuses name has one green pull request run, #7."""
         FakeStatuses.answers, FakeStatuses.asked = answers, []
+        FakeStatuses.runs = {c: (200, [run(c)]) for c in answers} if runs is None else runs
         work = tempfile.mkdtemp(dir=tree_dir)
+        if seed:
+            open(f"{work}/left-over", "w").close()
         out = f"{work}.out"
         open(out, "w").close()
         done = subprocess.run(["bash", "-e", "-c", tree_step["run"]], cwd=work, capture_output=True, text=True, env={
             "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "0",
-            "REPO_URL": repo_url, "SHA": sha, "RUN_TOKEN": "run-token", "CONTEXT": "CI / quality (pull_request)",
+            "REPO_URL": repo_url, "SHA": sha, "RUN_TOKEN": token, "CONTEXT": "CI / quality (pull_request)",
             "GITHUB_OUTPUT": out, "GITHUB_API_URL": api, "GITHUB_REPOSITORY": "dlepaux/x",
             "GITHUB_SERVER_URL": "https://forge.test/"})
         return done, open(out).read()
@@ -837,8 +853,10 @@ with tempfile.TemporaryDirectory() as tree_dir:
     done, said = tree_check(merge, {head: (200, [status(), status("CI / lint (pull_request)")])})
     check("tree: a merge whose tree is its tested head's says yes, with the run that tested it",
           done.returncode == 0 and said == yes)
-    check("tree: it asks the head's statuses, with the run's own token",
-          FakeStatuses.asked == [(f"/api/v1/repos/dlepaux/x/commits/{head}/status?limit=50", "token run-token")])
+    check("tree: it asks the head's statuses, then its pull request runs, with the run's own token",
+          FakeStatuses.asked == [(f"/api/v1/repos/dlepaux/x/commits/{head}/status?limit=50", "token run-token"),
+                                 (f"/api/v1/repos/dlepaux/x/actions/runs?event=pull_request&head_sha={head}&limit=50",
+                                  "token run-token")])
     done, said = tree_check(head, {head: (200, [status()])})
     check("tree: a fast-forward to a tested head says yes", done.returncode == 0 and said == yes)
     for name, sha, answers in (
@@ -861,6 +879,24 @@ with tempfile.TemporaryDirectory() as tree_dir:
     ):
         done, said = tree_check(merge, answers)
         check(f"tree: {name} says no, and the step passes", done.returncode == 0 and said == "")
+    for name, runs in (
+        ("a head whose runs the forge does not list", {head: (403, [])}),
+        ("a head with no run of the status's number", {head: (200, [run(head, number=8)])}),
+        ("a head whose run of that number is twice", {head: (200, [run(head), run(head)])}),
+        ("a head whose run failed as a whole", {head: (200, [run(head, state="failure")])}),
+        ("a head whose run is still running", {head: (200, [run(head, state="running")])}),
+        ("a head whose run is another commit's", {head: (200, [run(base)])}),
+        ("a head whose run is a push's", {head: (200, [run(head, event="push")])}),
+    ):
+        done, said = tree_check(merge, {head: (200, [status()])}, runs=runs)
+        check(f"tree: {name} says no, and the step passes",
+              done.returncode == 0 and said == "" and "runs its whole gate" in done.stdout)
+    done, said = tree_check(merge, {head: (200, [status()])}, token="")
+    check("tree: a request it cannot make is a doubt, not a red step",
+          done.returncode == 0 and said == "" and "::error::" not in done.stdout and "runs its whole gate" in done.stdout)
+    done, said = tree_check(merge, {head: (200, [status()])}, seed=True)
+    check("tree: a workspace that is not empty says no, asking the forge nothing",
+          done.returncode == 0 and said == "" and FakeStatuses.asked == [] and "not empty" in done.stdout)
     done, said = tree_check(merge, {head: (200, [status()])}, repo_url=f"file://{tree_dir}/nowhere")
     check("tree: a fetch that fails says no, and the step passes",
           done.returncode == 0 and said == "" and "did not finish" in done.stdout)

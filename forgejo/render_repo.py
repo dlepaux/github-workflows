@@ -365,13 +365,10 @@ FORGE_MERGE_LEGS = (
 # gates, build and move) fits between this check and this run's PUT, seconds against minutes, and the
 # next push's run puts :latest right again. Every program reads its secrets from its env, never argv,
 # and reaches the network through `call`.
-FORGE_API_PY = r'''
-import base64, hashlib, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
-
-
-def fail(message):
-    print(f"::error::{message}")
-    sys.exit(1)
+# FORGE_CALL_PY is the requests alone, and calls a `fail` each program defines for itself: a guard
+# fails red, while the tree check (TESTED_TREE_PY) only doubts and runs the gates.
+FORGE_CALL_PY = r'''
+import json, os, re, sys, time, urllib.error, urllib.request
 
 
 def call(url, headers=None, method="GET", data=None):
@@ -396,6 +393,12 @@ def forge_api(path):
         fail("RUN_TOKEN is empty: the step's env must carry github.token")
     url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
     return call(url, {"Authorization": f"token {os.environ['RUN_TOKEN']}"})
+'''
+FORGE_API_PY = FORGE_CALL_PY + r'''
+
+def fail(message):
+    print(f"::error::{message}")
+    sys.exit(1)
 
 
 def branch_head():
@@ -452,6 +455,8 @@ HEAD_GUARD_PY = FORGE_API_PY + 'sys.exit(0 if at_head()[0] else 10)\n'
 # manifest made in the registry: the bytes the build pushed, so the digest under :latest is the one it
 # tested, list or single image alike, on GHCR and the forge both (where `imagetools create` fails).
 MOVE_LATEST_PY = FORGE_API_PY + r'''
+import base64, hashlib, urllib.parse
+
 MEDIA = ("application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
          "application/vnd.docker.distribution.manifest.list.v2+json",
          "application/vnd.docker.distribution.manifest.v2+json")
@@ -756,11 +761,17 @@ def gather_job(repo, gate_id, gate, gates):
 # merge was a fast-forward; git says which, since the run's token reads no pull request (HL-1221). The
 # trees come from git too: the forge's git/commits and git/trees answers give the commit's sha for its
 # tree's. The status is the combined one, the newest per context, so a re-run still pending is no pass.
+# The status names its run by number (target_url), and the check reads that run back from the forge's
+# Actions: a pull request run, of the head itself, that ended green as a whole.
+#
+# What the skip gives up: a check whose answer depends on the day, not the tree, such as cargo deny's
+# advisory database, is not asked again on main. An advisory published between the pull request's run
+# and its merge is first seen by the next run that runs the gate, as it would be on any day without one.
 TESTED_TREE_JOB = "tree"
 EVENT_READ = re.compile(r"\bgithub\.|\bsecrets\.|\$\{?GITHUB_(?!(ENV|PATH|OUTPUT|STEP_SUMMARY)\b)")
 TESTED_TREE_IF = f"github.event_name == 'push' && {ON_MAIN}"
 TESTED_GATE_IF = f"!cancelled() && needs.{TESTED_TREE_JOB}.outputs.tested != 'true'"
-TESTED_TREE_PY = FORGE_API_PY + r'''
+TESTED_TREE_PY = FORGE_CALL_PY + r'''
 import subprocess
 
 
@@ -770,6 +781,29 @@ def git(*args):
 
 def doubt(reason):
     print(f"::notice::{reason}, so main runs its whole gate")
+
+
+def fail(message):
+    """A request that cannot be made is one more doubt: the step passes with no yes, and the gates run."""
+    doubt(message)
+    sys.exit(0)
+
+
+def green_run(number, head):
+    """The doubt, if any, about pull request run `number` having tested `head` and ended green."""
+    status, _, body = forge_api(f"actions/runs?event=pull_request&head_sha={head}&limit=50")
+    if status != 200:
+        return f"the forge did not list {head[:7]}'s pull request runs (HTTP {status})"
+    runs = [r for r in json.loads(body).get("workflow_runs") or []
+            if isinstance(r, dict) and r.get("index_in_repo") == number]
+    if len(runs) != 1:
+        return f"the forge lists {len(runs)} pull request runs #{number} of {head[:7]}"
+    run = runs[0]
+    if run.get("event") != "pull_request" or run.get("commit_sha") != head:
+        return f"run #{number} is a {run.get('event')!r} run of {str(run.get('commit_sha'))[:7]}, not {head[:7]}'s pull request"
+    if run.get("status") != "success":
+        return f"run #{number} of {head[:7]} ended {run.get('status')!r}"
+    return None
 
 
 def tested_head():
@@ -800,8 +834,12 @@ def tested_head():
     if found.get("creator"):
         return doubt(f"{context} on {head[:7]} was posted by a user, not by the forge's Actions")
     path = found.get("target_url") or ""
-    if not re.fullmatch(rf"/{re.escape(os.environ['GITHUB_REPOSITORY'])}/actions/runs/[0-9]+/jobs/[0-9]+", path):
+    link = re.fullmatch(rf"/{re.escape(os.environ['GITHUB_REPOSITORY'])}/actions/runs/([0-9]+)/jobs/[0-9]+", path)
+    if not link:
         return doubt(f"{context} on {head[:7]} links {path!r}, no run of this repo")
+    run_doubt = green_run(int(link.group(1)), head)
+    if run_doubt:
+        return doubt(run_doubt)
     return os.environ["GITHUB_SERVER_URL"].rstrip("/") + path, head
 
 
@@ -815,6 +853,8 @@ if found:
 # The step never fails: an error anywhere is one more doubt, and the gates run.
 TESTED_TREE_RUN = (
     "set -u\n"
+    # A workspace that holds anything is not this run's alone: what git finds there is no proof.
+    '[ -z "$(ls -A)" ] || { echo "::notice::the workspace is not empty, so main runs its whole gate"; exit 0; }\n'
     # Bounded, so a stalled fetch is a doubt and not a red job at the job's own timeout; the script's
     # requests are bounded too (three tries of 60 s), all well inside the job's 5 minutes.
     'git init -q . && timeout 60 git fetch -q --depth=2 --filter=tree:0 "$REPO_URL" "$SHA" \\\n'
