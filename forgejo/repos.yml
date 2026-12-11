@@ -841,7 +841,14 @@ jidoka:
           } >> "$GITHUB_ENV"
       - checkout
       - name: Test
-        run: cargo test --locked --no-fail-fast
+        # JID-178 (HL-1265): nextest runs the test binaries side by side and the wall-clock tests one at a
+        # time (Jidoka's .config/nextest.toml, profile ci: no fail-fast, no retries). It runs no doc tests,
+        # so cargo runs them after, whatever nextest's result.
+        run: |
+          rc=0
+          cargo nextest run --locked --workspace --profile ci || rc=$?
+          cargo test --locked --workspace --doc --no-fail-fast || rc=$?
+          exit "$rc"
     extras:
       class: browser
       timeout: 45
