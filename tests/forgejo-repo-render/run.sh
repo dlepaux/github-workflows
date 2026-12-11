@@ -692,12 +692,13 @@ check("jidoka: test builds with line tables only (HL-1253)",
 check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")
 check("jidoka: lint runs on a heavy runner", jidoka["lint"]["runs-on"][-1] == "ci-heavy")
 # Nothing of the one gate it was is lost: each step the one gate ran, in one gate alone and in its order.
-# The list is written out here, since main stops carrying the one gate once this lands.
+# The list is written out here, since main stops carrying the one gate once this lands. The split
+# first left out the gate script (HL-1265), which this list then missed too.
 steps = {g: [s["name"] for s in table["jidoka"]["gates"][g]["steps"]
              if isinstance(s, dict) and s["name"] != "Point at the runner's toolchain"]
          for g in ("lint", "test", "extras")}
 check("jidoka: every step the one gate ran, run once", steps == {
-    "lint": ["Build script", "Format", "Clippy", "Each crate alone", "Docs", "Dependencies"],
+    "lint": ["Build script", "Gate script", "Format", "Clippy", "Each crate alone", "Docs", "Dependencies"],
     "test": ["Test"],
     "extras": ["Wide sweep", "The page in a browser"],
 })

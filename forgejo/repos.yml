@@ -803,6 +803,9 @@ jidoka:
       # request too, where the sandbox job never does.
       - name: Build script
         run: dev/image/build-script-check.sh
+      # dev/gate.sh's own proof, with a stand-in cargo (JID-121). HL-1252's split dropped it; HL-1265 puts it back.
+      - name: Gate script
+        run: dev/gate-check.sh
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
