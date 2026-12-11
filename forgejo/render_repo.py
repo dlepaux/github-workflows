@@ -765,8 +765,9 @@ def gather_job(repo, gate_id, gate, gates):
 # Actions: a pull request run, of the head itself, that ended green as a whole.
 #
 # What the skip gives up: a check whose answer depends on the day, not the tree, such as cargo deny's
-# advisory database, is not asked again on main. An advisory published between the pull request's run
-# and its merge is first seen by the next run that runs the gate, as it would be on any day without one.
+# advisory database, or a runner toolchain that changed since the pull request's run, is not asked again
+# on main. An advisory published, or a toolchain moved, between the pull request's run and its merge is
+# first seen by the next run that runs the gate, as it would be on any day without one.
 TESTED_TREE_JOB = "tree"
 EVENT_READ = re.compile(r"\bgithub\.|\bsecrets\.|\$\{?GITHUB_(?!(ENV|PATH|OUTPUT|STEP_SUMMARY)\b)")
 TESTED_TREE_IF = f"github.event_name == 'push' && {ON_MAIN}"
@@ -854,8 +855,8 @@ if found:
 TESTED_TREE_RUN = (
     # Rendered into the workflow, where the YAML keeps no comment: the trade-off is said where it is made.
     "# A yes skips main's gates, so a check whose answer depends on the day and not the tree (cargo deny's\n"
-    "# advisories) is not asked again on main: an advisory published since the pull request's run is first\n"
-    "# seen by the next run that runs the gate (HL-1259).\n"
+    "# advisories, the runner's toolchain) is not asked again on main: an advisory published, or a toolchain\n"
+    "# moved, since the pull request's run is first seen by the next run that runs the gate (HL-1259).\n"
     "set -u\n"
     # A workspace that holds anything is not this run's alone: what git finds there is no proof.
     '[ -z "$(ls -A)" ] || { echo "::notice::the workspace is not empty, so main runs its whole gate"; exit 0; }\n'

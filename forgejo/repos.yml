@@ -821,7 +821,8 @@ jidoka:
         run: cargo deny check
     test:
       # Either arch (HL-1257, David: "Yes, go for the srv-compute overflow"): the Pis' sized runners
-      # first, srv-compute's x64 once both hold one.
+      # first, srv-compute's x64 once both hold one. Declared gap: an overflowed run tests on x86_64 while
+      # main deploys arm64, so an arm64-only failure can reach main green (accepted by the JID PM, 2026-12-11).
       class: sized-any
       timeout: 40
       # Line tables only (HL-1253): full debuginfo filled ci-sized's 3G and swapped 1.4G at link in run 153,
@@ -900,6 +901,24 @@ chat-model:
   image_timeout: 60
   multi_arch: true
   # Publishes to the forge registry (HL-843): GitHub and GHCR are leaving (HL-508).
+  registry: forge
+jidoka-smoke:
+  family: image
+  note: |-
+    The toy repo of Jidoka's live smoke run (homelab HL-1263, Jidoka's JID-199 and dev/smoke/toy).
+    test is the pull request's required check; main builds the busybox host, whose /version answers the
+    commit it was built from (the GIT_SHA build arg), and deploys it to srv-apps, where Jidoka's server
+    reads it to know a merge is live.
+  gates:
+    test:
+      class: medium
+      timeout: 5
+      steps:
+      - checkout
+      - name: Test
+        run: sh test.sh
+  image_timeout: 10
+  deploy_url: https://apps.webhook.lepaux.com/deploy
   registry: forge
 curatarr:
   family: image
