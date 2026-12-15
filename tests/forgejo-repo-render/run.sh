@@ -698,10 +698,15 @@ steps = {g: [s["name"] for s in table["jidoka"]["gates"][g]["steps"]
              if isinstance(s, dict) and s["name"] != "Point at the runner's toolchain"]
          for g in ("lint", "test", "extras")}
 check("jidoka: every step the one gate ran, run once", steps == {
-    "lint": ["Build script", "Gate script", "Format", "Clippy", "Each crate alone", "Docs", "Dependencies"],
+    "lint": ["No file memory", "Build script", "Gate script", "Format", "Clippy", "Each crate alone", "Docs", "Dependencies"],
     "test": ["Test"],
-    "extras": ["Wide sweep", "The page in a browser"],
+    "extras": ["Wide sweep"],
 })
+# Jidoka's memories live in Jidoka (JID-360, HL-1308): lint runs the repo's own memory check, and runs it
+# bare, so a missing script fails the step (bash exits 127) instead of skipping it.
+memory_step = [s for s in jidoka["lint"]["steps"] if s.get("name") == "No file memory"]
+check("jidoka: lint runs the memory check, failing closed (HL-1308)",
+      len(memory_step) == 1 and memory_step[0]["run"] == "bash .claude/memory-check.sh")
 
 
 def gather_exit(job, results):
