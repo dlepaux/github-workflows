@@ -491,6 +491,9 @@ srv-runner-2:
 srv-runner-3:
   family: lint
   sources_lock_trigger: true
+srv-runner-4:
+  family: lint
+  sources_lock_trigger: true
 srv-swiss:
   family: lint
   sources_lock_trigger: true

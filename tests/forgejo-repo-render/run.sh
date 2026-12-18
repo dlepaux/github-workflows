@@ -1566,8 +1566,8 @@ check("the by-digest output's push=true is the push the check reads, not push-by
 # sources lock (homelab HL-1153). srv-apps itself never does, and srv-media's call follows its publish.
 TRIGGER = rr.SOURCES_LOCK_FILE
 triggering = sorted(r for r, e in table.items() if TRIGGER in rr.files_of(e))
-check(f"the six siblings with a sources-lock trigger ({triggering})", triggering == [
-    "srv-core", "srv-runner-1", "srv-runner-2", "srv-runner-3", "srv-swiss", "vps-edge"])
+check(f"the seven siblings with a sources-lock trigger ({triggering})", triggering == [
+    "srv-core", "srv-runner-1", "srv-runner-2", "srv-runner-3", "srv-runner-4", "srv-swiss", "vps-edge"])
 for repo in triggering:
     trig = yaml.safe_load(rr.render_file(repo, table[repo], TRIGGER, DEPLOY))
     check(f"{repo}: the trigger runs on a services.yaml change on main, or by hand", trig["on"] == {
