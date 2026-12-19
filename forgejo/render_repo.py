@@ -1482,14 +1482,18 @@ def side_image_jobs(repo, entry, gates, publishes, push_step_env):
         raise RenderError(f"{repo}: side_images must be a mapping of job name to its settings")
     jobs = {}
     for name, image in side.items():
-        checked_keys(f"{repo}/{name}", image, {"timeout", "env"}, {"timeout"})
-        if not SIDE_IMAGE_NAME.match(name) or name.endswith("-image") or name in set(gates) | {"image", "deploy"}:
+        checked_keys(f"{repo}/{name}", image, {"timeout", "env", "arches"}, {"timeout"})
+        legs = [f"{name}-{arch}" for arch in IMAGE_PLATFORMS] if "arches" in image else []
+        if not SIDE_IMAGE_NAME.match(name) or name.endswith("-image") or {name, *legs} & (set(gates) | {"image", "deploy"}):
             raise RenderError(f"{repo}: side image {name!r} needs a job name of its own, without -image")
         env = image.get("env", {})
         if not isinstance(env, dict) or not all(
                 isinstance(k, str) and isinstance(v, str) and SIDE_IMAGE_ENV.match(v) and k not in push_step_env
                 for k, v in env.items()):
             raise RenderError(f"{repo}/{name}: env takes only new names set from a repo variable (${{{{ vars.NAME }}}})")
+        if "arches" in image:
+            jobs.update(side_image_legs(repo, entry, name, image, gates, publishes, {**push_step_env, **env}))
+            continue
         jobs[name] = {
             "needs": needing(gate_ends(gates)),
             "if": publishes,
@@ -1504,6 +1508,50 @@ def side_image_jobs(repo, entry, gates, publishes, push_step_env):
             }, move_latest_step(repo, entry, "build", "true", False, credential_of(push_step_env))],
         }
     return jobs
+
+
+def side_image_legs(repo, entry, name, image, gates, publishes, step_env):
+    """A side image on both arches (JID-103): multi_arch_jobs' shape, with the repo's script in both
+    halves. Each leg runs `build-image.sh <name>` on its own arch's hardware for its PLATFORM, pushes
+    by digest under no tag (FORGE_BUILD_LEG says why), and hands on `digests`, a line the script writes
+    and alone reads, so the render names no image of the repo's. The merge, under the plain name, runs
+    `build-image.sh <name>-merge` with each leg's line, and is the only job that tags. A leg's push by
+    digest still needs the push token, as the fleet's legs do: on the forge it is owner-wide, so no
+    token of a narrower write exists for it to hold instead (HL-1350)."""
+    if image["arches"] != list(IMAGE_PLATFORMS):
+        raise RenderError(f"{repo}/{name}: arches must be {list(IMAGE_PLATFORMS)}, as the merge joins both")
+    legs = {
+        f"{name}-{arch}": {
+            "needs": needing(gate_ends(gates)),
+            "if": publishes,
+            "runs-on": runs_on("heavy", arch),
+            "timeout-minutes": image["timeout"],
+            "outputs": {"digests": "${{ steps.leg.outputs.digests }}"},
+            "steps": [CHECKOUT, {
+                "name": f"Build the {name} images for {platform} and push them by digest",
+                "id": "leg",
+                "env": {**step_env, "PLATFORM": platform},
+                "run": f"{BUILD_IMAGE} {name}",
+            }],
+        }
+        for arch, platform in IMAGE_PLATFORMS.items()
+    }
+    merge_env = {k: v for k, v in step_env.items() if k not in image.get("env", {})}
+    merge_env.update({f"DIGESTS_{a.upper()}": f"${{{{ needs.{name}-{a}.outputs.digests }}}}" for a in IMAGE_PLATFORMS})
+    # No condition of its own: past a skipped leg the server skips it without a runner (HL-798).
+    merge = {
+        "needs": gate_ends(gates) + list(legs),
+        "runs-on": runs_on("medium"),
+        "timeout-minutes": 10,
+        "outputs": LATEST_OUTPUT,
+        "steps": [CHECKOUT, {
+            "name": f"Merge the {name} images' legs under their tags",
+            "id": "build",
+            "env": merge_env,
+            "run": f"{BUILD_IMAGE} {name}-merge",
+        }, move_latest_step(repo, entry, "build", "true", False, credential_of(step_env))],
+    }
+    return {**legs, name: merge}
 
 
 def images_workflow(repo, entry, deploy_step_run):

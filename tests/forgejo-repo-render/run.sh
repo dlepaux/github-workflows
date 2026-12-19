@@ -183,7 +183,7 @@ for repo, wf in rendered.items():
                 **({job_id: None} if table[repo].get("multi_arch") and job_id in ("docker", "rebuild") else {}),
             }
             check(f"{repo}/{job_id}: guard pinned", job.get("if") == pinned.get(plain(job_id), PUBLISHERS[plain(job_id)]))
-        elif table[repo]["family"] == "image" and job_id in ("image", *table[repo].get("side_images", {})):
+        elif table[repo]["family"] == "image" and plain(job_id) in ("image", *table[repo].get("side_images", {})):
             continue  # Their own cases are below: these jobs publish, behind the gates.
         elif table[repo]["family"] != "pages":
             # A gate runs on the pull request, so only the read-only install token may reach it.
@@ -310,6 +310,9 @@ def side_image_checks(repo, entry, wf):
     jobs = wf["jobs"]
     image_env = work(jobs["image"])["env"]
     for name, side in entry.get("side_images", {}).items():
+        if "arches" in side:
+            side_image_leg_checks(repo, entry, wf, name, side)
+            continue
         job = jobs[name]
         needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
         step = work(job)
@@ -322,6 +325,43 @@ def side_image_checks(repo, entry, wf):
         check(f"{repo}/{name}: one checkout of the pushed commit",
               len(checkouts(job)) == 1 and job["steps"][0]["env"]["SHA"] == "${{ github.sha }}")
         check(f"{repo}/{name}: the deploy does not wait on it", name not in str(jobs.get("deploy", {}).get("needs", "")))
+
+
+# A side image on both arches (JID-103): a leg per arch on its own hardware, past every gate and on main
+# only as the one job was, and a merge that needs them both, under the job's plain name.
+def side_image_leg_checks(repo, entry, wf, name, side):
+    jobs = wf["jobs"]
+    image_env = work(jobs["image"])["env"]
+    legs = [f"{name}-arm64", f"{name}-x64"]
+    for leg, platform in zip(legs, ("linux/arm64", "linux/amd64")):
+        job = jobs[leg]
+        needs = [job["needs"]] if isinstance(job["needs"], str) else job["needs"]
+        step = work(job)
+        check(f"{repo}/{leg}: needs every gate", set(needs) == ends(entry))
+        check(f"{repo}/{leg}: runs only where the image publishes", "${{ " + job["if"] + " }}" == image_env["PUBLISH"])
+        check(f"{repo}/{leg}: builds on its own arch's heavy runner",
+              job["runs-on"] == ["self-hosted", leg.rsplit("-", 1)[1], "ci-heavy"])
+        check(f"{repo}/{leg}: the script is told which images", step["run"] == f"{rr.BUILD_IMAGE} {name}")
+        check(f"{repo}/{leg}: the push env is the image's, plus its own vars and its platform",
+              step["env"] == {**image_env, **side.get("env", {}), "PLATFORM": platform})
+        check(f"{repo}/{leg}: hands on the digests its step wrote, and moves no latest",
+              job["outputs"] == {"digests": "${{ steps.leg.outputs.digests }}"} and step["id"] == "leg"
+              and len(job["steps"]) == 2)
+        check(f"{repo}/{leg}: one checkout of the pushed commit",
+              len(checkouts(job)) == 1 and job["steps"][0]["env"]["SHA"] == "${{ github.sha }}")
+    merge = jobs[name]
+    step = work(merge)
+    check(f"{repo}/{name}: the merge needs every gate, then both legs", merge["needs"] == sorted(ends(entry)) + legs)
+    check(f"{repo}/{name}: the merge has no condition, as its legs carry the guard (HL-798)", "if" not in merge)
+    check(f"{repo}/{name}: the merge runs on a medium runner", merge["runs-on"][-1] == "ci-medium")
+    check(f"{repo}/{name}: the script is told to merge", step["run"] == f"{rr.BUILD_IMAGE} {name}-merge")
+    check(f"{repo}/{name}: the merge's env is the image's push env and each leg's digests, not the build's vars",
+          step["env"] == {**image_env, "DIGESTS_ARM64": f"${{{{ needs.{legs[0]}.outputs.digests }}}}",
+                          "DIGESTS_X64": f"${{{{ needs.{legs[1]}.outputs.digests }}}}"})
+    check(f"{repo}/{name}: the merge moves no latest of its own", merge["steps"][-1]["name"] == "Move latest"
+          and merge["steps"][-1]["env"]["REQUIRE"] == "false")
+    check(f"{repo}/{name}: the deploy waits on neither leg nor the merge",
+          not {name, *legs} & set(str(jobs.get("deploy", {}).get("needs", "")).replace("'", " ").replace(",", " ").split()))
 
 
 sided = [r for r, e in table.items() if e.get("side_images")]
@@ -342,6 +382,12 @@ if sided:
     refuses("a side image env over the push env", side,
             with_side({"sbx": {"timeout": 9, "env": {"IMAGE": "${{ vars.IMAGE }}"}}}), "repo variable")
     refuses("side images as a list", side, with_side([{"sbx": {"timeout": 9}}]), "mapping")
+    for arches in (["x64"], ["x64", "arm64"], ["arm64", "x64", "x64"], "both", []):
+        refuses(f"a side image on arches {arches!r}", side, with_side({"sbx": {"timeout": 9, "arches": arches}}), "arches must be")
+    a_gate = next(g for g, spec in table[side]["gates"].items() if "gathers" not in spec and "tested_tree" not in spec)
+    refuses("a side image whose leg is named like a gate", side,
+            {**with_side({"sbx": {"timeout": 9, "arches": ["arm64", "x64"]}}),
+             "gates": {**table[side]["gates"], "sbx-x64": table[side]["gates"][a_gate]}}, "of its own")
     refuses("side images on the images family", "dinle", {**table["dinle"], "side_images": {"sbx": {"timeout": 9}}}, "does not carry")
 
 
@@ -682,7 +728,9 @@ check("jidoka: quality gathers lint, test and extras, past the tree check", gath
 check("jidoka: quality always runs", gather["if"] == "always()")
 check("jidoka: quality runs nothing of the repo's", checkouts(gather) == [] and len(gather["steps"]) == 1)
 check("jidoka: the image needs quality alone", jidoka["image"]["needs"] == "quality")
-check("jidoka: the sandbox needs quality alone", jidoka["sandbox"]["needs"] == "quality")
+check("jidoka: each sandbox leg needs quality alone, and the merge quality and both legs (JID-103)",
+      jidoka["sandbox-arm64"]["needs"] == jidoka["sandbox-x64"]["needs"] == "quality"
+      and jidoka["sandbox"]["needs"] == ["quality", "sandbox-arm64", "sandbox-x64"])
 check("jidoka: lint, test and extras run side by side, each past the tree check alone",
       all(jidoka[g]["needs"] == "tree" for g in ("lint", "test", "extras")))
 check("jidoka: test keeps a sized runner to itself, on either arch (HL-1257)",
@@ -1240,7 +1288,7 @@ for (repo, events), text in forge_renders.items():
                   mover(step, name) or named == allowed and (script_call(body) or len(named) == 2))
         check(f"{where}: every {'/'.join(holders)} job holds {name}, and no other job",
               {j for j, _ in steps} == {j for j in wf["jobs"] if plain(j) in holders
-                                                  or ("image" in holders and j in table[repo].get("side_images", {}))})
+                                                  or ("image" in holders and plain(j) in table[repo].get("side_images", {}))})
         check(f"{where}: no job holds {name} outside its steps",
               all(name not in yaml.safe_dump({k: v for k, v in job.items() if k != "steps"}) for job in wf["jobs"].values()))
     family_checks = {"image": image_family_checks, "images": images_family_checks}.get(table[repo]["family"])

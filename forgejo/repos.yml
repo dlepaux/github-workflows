@@ -877,13 +877,15 @@ jidoka:
       # HL-1259: a merge whose tree is its pull request head's runs none of the three again on main.
       tested_tree: true
   image_timeout: 45
-  # The executor's sandbox images (JID-61), built beside the server's on every push to main and not on a
-  # pull request: build-image.sh sandbox publishes $IMAGE-sbx-runner, -sbx-runner-ca (jidoka.lab's CA
-  # built in, from the repo variable homelab sets) and -sbx-proxy at sha-<commit>. The deploy does not
-  # wait on them, as srv-apps runs none of them.
+  # The executor's sbx templates (JID-61, JID-407), built beside the server's on every push to main and
+  # not on a pull request: build-image.sh sandbox builds $IMAGE-sbx-runner and -sbx-runner-ca (jidoka.lab's
+  # CA built in, from the repo variable homelab sets) on each arch and pushes them by digest, and
+  # build-image.sh sandbox-merge joins the legs under sha-<commit>, so an x86 executor host pulls its own
+  # entry (JID-103, HL-1350). The deploy does not wait on them, as srv-apps runs none of them.
   side_images:
     sandbox:
       timeout: 45
+      arches: [arm64, x64]
       env:
         JIDOKA_LAB_CA_PEM: ${{ vars.JIDOKA_LAB_CA_PEM }}
   deploy_url: https://apps.webhook.lepaux.com/deploy
