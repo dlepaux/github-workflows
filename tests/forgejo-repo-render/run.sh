@@ -944,12 +944,12 @@ with tempfile.TemporaryDirectory() as tree_dir:
         ("a head with no quality status", {head: (200, [status("CI / lint (pull_request)")])}),
         ("a head whose quality status is twice", {head: (200, [status(), status()])}),
         ("a head with quality on a push alone", {head: (200, [status("CI / quality (push)")])}),
-        ("a head the forge tells nothing of", {head: (404, [])}),
+        ("a head the forge refuses to tell of", {head: (404, [status()])}),
     ):
         done, said = tree_check(merge, answers)
         check(f"tree: {name} says no, and the step passes", done.returncode == 0 and said == "")
     for name, runs in (
-        ("a head whose runs the forge does not list", {head: (403, [])}),
+        ("a head whose runs the forge does not list", {head: (403, [run(head)])}),
         ("a head with no run of the status's number", {head: (200, [run(head, number=8)])}),
         ("a head whose run of that number is twice", {head: (200, [run(head), run(head)])}),
         ("a head whose run failed as a whole", {head: (200, [run(head, state="failure")])}),
