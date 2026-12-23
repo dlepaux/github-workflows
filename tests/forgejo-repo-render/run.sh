@@ -717,6 +717,10 @@ gate["class"] = "sized-any"
 check("a sized-any gate runs on ci-sized-any and names no arch",
       rr.gate_job(service, gate_id, gate)["runs-on"] == ["self-hosted", "ci-sized-any"])
 check("an arch passed to sized-any is not offered", rr.runs_on("sized-any", "x64") == ["self-hosted", "ci-sized-any"])
+# HL-1404: heavy-any the same, on homelab's opt-in job.
+gate["class"] = "heavy-any"
+check("a heavy-any gate runs on ci-heavy-any and names no arch",
+      rr.gate_job(service, gate_id, gate)["runs-on"] == ["self-hosted", "ci-heavy-any"])
 
 # HL-1252: gates side by side, gathered under the one name a branch rule and a deploy read. A gate whose
 # need did not succeed is skipped, and a skipped job's status may pass a required check, so the gathering

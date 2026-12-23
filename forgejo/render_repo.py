@@ -57,8 +57,10 @@ BUILD_IMAGE = ".forgejo/build-image.sh"
 # sized-any is sized on either arch (HL-1257): its label names no arch, so it runs on the Pis' sized
 # runners first and overflows to srv-compute's x64 when both hold one. Only a gate whose work passes on
 # both arches may take it, and homelab binds the label to the repos that opted in.
-CLASSES = ("heavy", "medium", "large", "sized", "browser", "sized-any")
-ARCHLESS_CLASSES = ("sized-any",)
+# heavy-any is lean heavy on either arch (HL-1404), under the same two rules: srv-runner-4's x64 first, then
+# the Pis and srv-core, never srv-compute.
+CLASSES = ("heavy", "medium", "large", "sized", "browser", "sized-any", "heavy-any")
+ARCHLESS_CLASSES = ("sized-any", "heavy-any")
 GATE_REQUIRED = {"class", "timeout", "steps"}
 GATE_KEYS = GATE_REQUIRED | {"env"}
 FAMILY_KEYS = {
