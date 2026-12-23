@@ -792,7 +792,11 @@ jidoka:
     commit: Jidoka's main takes pushes only through its approved merges, so nothing here pushes to it.
   gates:
     lint:
-      class: heavy
+      # Either arch (HL-1404): srv-runner-4's x64 first, then the Pis. It publishes nothing and passes no
+      # artefact on. Declared gap: with test on x64 too, a change can reach main with only what the image job
+      # builds, the server, compiled for arm64. The executor is then first compiled there when a host installs
+      # it. Jidoka has no arch-specific code today. Way back: class heavy.
+      class: heavy-any
       timeout: 40
       steps:
       - name: Point at the runner's toolchain

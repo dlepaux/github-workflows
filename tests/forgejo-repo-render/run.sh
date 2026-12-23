@@ -742,7 +742,8 @@ check("jidoka: test keeps a sized runner to itself, on either arch (HL-1257)",
 check("jidoka: test links with lld on arm64, and leaves the debug level to Cargo.toml (HL-1258)",
       jidoka["test"].get("env") == {"CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=lld"})
 check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")
-check("jidoka: lint runs on a heavy runner", jidoka["lint"]["runs-on"][-1] == "ci-heavy")
+check("jidoka: lint runs on a lean heavy runner of either arch (HL-1404)",
+      jidoka["lint"]["runs-on"] == ["self-hosted", "ci-heavy-any"])
 # Nothing of the one gate it was is lost: each step the one gate ran, in one gate alone and in its order.
 # The list is written out here, since main stops carrying the one gate once this lands. The split
 # first left out the gate script (HL-1265), which this list then missed too.
