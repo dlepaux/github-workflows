@@ -706,6 +706,7 @@ def gate_job(repo, gate_id, gate):
 # gate whose need failed, was cancelled or was skipped is skipped itself, and a skipped job's status may
 # pass a required check, so the gathering job always runs and passes only when every gate it gathers
 # succeeded, whatever the forge makes of a skip (the pattern of rust-service.yml's release).
+GATHER_STEP = "Every gate succeeded"
 GATHER_RUN = """set -eu
 failed=0
 for gate in $RESULTS; do
@@ -729,7 +730,7 @@ def gather_job(repo, gate_id, gate, gates):
     if gate.get("tested_tree", False) not in (True, False):
         raise RenderError(f"{repo}/{gate_id}: tested_tree is true or false")
     results = " ".join(f"{g}=${{{{ needs.{g}.result }}}}" for g in gathered)
-    step = {"name": "Every gate succeeded", "env": {"RESULTS": results}, "run": GATHER_RUN}
+    step = {"name": GATHER_STEP, "env": {"RESULTS": results}, "run": GATHER_RUN}
     needs = list(gathered)
     if gate.get("tested_tree"):
         needs = [TESTED_TREE_JOB, *needs]
@@ -1460,6 +1461,9 @@ def image_workflow(repo, entry, deploy_step_run):
     On the forge, PUBLISH is FORGE_PUBLISHES itself, which this family's triggers make the same runs as
     GHCR's condition, so the token is set exactly when the script may push."""
     gates = gate_jobs(repo, entry)
+    side_builds = side_image_pull_request_jobs(repo, entry)
+    if side_builds:
+        gates = gather_side_builds(repo, gates, side_builds)
     job = {"needs": needing(gate_ends(gates))}
     if not entry.get("image_on_pull_request", False):
         job["if"] = "github.event_name != 'pull_request'"
@@ -1482,6 +1486,10 @@ def image_workflow(repo, entry, deploy_step_run):
                   move_latest_step(repo, entry, "build", "true", "deploy_url" in entry, credential_of(env), env["PUBLISH"])],
     })
     jobs = {**gates, "image": job, **side_image_jobs(repo, entry, gates, publishes, env)}
+    for name, builds in side_builds.items():
+        if set(builds) & set(jobs):
+            raise RenderError(f"{repo}/{name}: its pull request jobs {sorted(builds)} take a name another job has")
+        jobs.update(builds)
     if "deploy_url" in entry:
         # The same condition as PUBLISH: what the image job did not publish must not be deployed, nor
         # what it published while the branch had moved on, as :latest stayed for the newer run.
@@ -1503,13 +1511,13 @@ SIDE_IMAGE_ENV = re.compile(r"^\$\{\{ vars\.[A-Z][A-Z0-9_]* \}\}$")
 def side_image_jobs(repo, entry, gates, publishes, push_step_env):
     """Images built beside the main one (JID-61's sandbox), each a job past every gate, on main only,
     which runs the repo's build script told its name. They publish what the server does not run, so the
-    deploy does not wait on them, and a pull request never builds them."""
+    deploy does not wait on them. A pull request builds them only with `pull_request`, in jobs of their own."""
     side = entry.get("side_images", {})
     if not isinstance(side, dict):
         raise RenderError(f"{repo}: side_images must be a mapping of job name to its settings")
     jobs = {}
     for name, image in side.items():
-        checked_keys(f"{repo}/{name}", image, {"timeout", "env", "arches"}, {"timeout"})
+        checked_keys(f"{repo}/{name}", image, {"timeout", "env", "arches", "pull_request"}, {"timeout"})
         legs = [f"{name}-{arch}" for arch in IMAGE_PLATFORMS] if "arches" in image else []
         if not SIDE_IMAGE_NAME.match(name) or name.endswith("-image") or {name, *legs} & (set(gates) | {"image", "deploy"}):
             raise RenderError(f"{repo}: side image {name!r} needs a job name of its own, without -image")
@@ -1579,6 +1587,260 @@ def side_image_legs(repo, entry, name, image, gates, publishes, step_env):
         }, move_latest_step(repo, entry, "build", "true", False, credential_of(step_env))],
     }
     return {**legs, name: merge}
+
+
+# HL-1424: a side image with `pull_request` is also built by a pull request that changes one of its paths,
+# so a broken one is red before main publishes it. Those jobs are apart from main's legs, which keep their
+# own condition and always build main's commit again: a pull request's build, or its skip, proves nothing
+# to main, whatever the tree check says (HL-1259). A pull request's code runs in these jobs, so their env is
+# written out here, never taken from the push step's: PUBLISH is the word false, and no secret is named,
+# not even in an expression that would read empty.
+SIDE_IMAGE_PATH = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$")
+SIDE_CHANGED_IF = "github.event_name == 'pull_request'"
+# What the pull request changed comes from git, since the run's token reads neither a pull request nor
+# compare/ (HL-1221). It is read from the one commit the head and main last shared, so it covers every
+# commit of the pull request, before and after a rebase, and nothing main did since. `build=false` is
+# written on the last line alone: every doubt, a path the head does not hold included, builds.
+SIDE_CHANGED_RUN = r'''set -u
+build() {
+  echo "::notice::$1, so this run builds the $NAME images"
+  echo "build=true" >> "$GITHUB_OUTPUT"
+  exit 0
+}
+[ -z "$(ls -A)" ] || build "the workspace is not empty"
+git init -q . && timeout 60 git fetch -q --filter=blob:none "$REPO_URL" "$SHA" "+refs/heads/main:refs/remotes/origin/main" \
+  || build "the commits could not be fetched"
+base="$(git merge-base --all refs/remotes/origin/main "$SHA")" || build "$SHA shares no commit with main"
+[ "$(printf '%s\n' "$base" | wc -l)" -eq 1 ] || build "$SHA shares more than one last commit with main"
+[ "$base" != "$SHA" ] || build "$SHA is already in main"
+for path in $PATHS; do
+  git rev-parse -q --verify "$SHA:${path%/}" > /dev/null || build "$SHA holds no $path"
+  git diff-tree -r --quiet --no-renames "$base" "$SHA" -- ":(top,literal)${path%/}" || build "$path changed since $base"
+done
+echo "Nothing under $PATHS changed since $base: no $NAME image to build"
+echo "build=false" >> "$GITHUB_OUTPUT"
+'''
+# A leg's image, kept as an artifact of its run for a day. The forge's own artifact protocol (v4), spoken
+# here since upload-artifact sends blocks of 8 MiB and the nginx in front of the forge takes 1 MiB; the
+# blocks are paced under its 20 requests a second. Every job of the runner's host shares that rate, image
+# pulls included, so a 429 is waited out. The size the forge says it holds is the one proof of the whole: it
+# answers ok to a merge that lost bytes, and an error to a second finalize whose first answer was lost.
+# Declared gap (HL-1425): the forge never removes the blocks of an upload that died, which stay in its
+# tmpv4<run> directory.
+ARTIFACT_UPLOAD_PY = FORGE_CALL_PY + r'''
+import base64, datetime, hashlib, uuid, zipfile
+
+BLOCK, PACE = 1_000_000, 0.12
+PAUSE = 5
+
+
+def fail(message):
+    # An upload's URL is signed: its query is a credential, and stays out of the log.
+    print("::error::" + re.sub(r"\?\S*", "?...", message))
+    sys.exit(1)
+
+
+def ids():
+    # The run's and the job's own ids, as the forge wrote them in the token it gave this job.
+    try:
+        payload = os.environ["ACTIONS_RUNTIME_TOKEN"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        run, job = re.search(r"Actions\.Results:(\d+):(\d+)", claims["scp"]).groups()
+    except (KeyError, IndexError, ValueError, AttributeError):
+        fail("the runner gave this step no artifact token it can read")
+    return {"workflow_run_backend_id": run, "workflow_job_run_backend_id": job}
+
+
+def send(*request):
+    for _ in range(12):
+        status, _, answer = call(*request)
+        if status != 429:
+            break
+        time.sleep(PAUSE)
+    return status, answer
+
+
+def ask(method, **body):
+    url = (os.environ["ACTIONS_RESULTS_URL"].rstrip("/")
+           + "/twirp/github.actions.results.api.v1.ArtifactService/" + method)
+    return send(url, {"Authorization": "Bearer " + os.environ["ACTIONS_RUNTIME_TOKEN"],
+                      "Content-Type": "application/json"}, "POST", json.dumps({**IDS, **body}).encode())
+
+
+def service(method, **body):
+    status, answer = ask(method, **body)
+    if status != 200:
+        fail(f"the forge refused {method} (HTTP {status})")
+    return json.loads(answer)
+
+
+class Blocks:
+    # What the zip writes, sent on a block at a time, so the runner's disk holds no second copy.
+    def __init__(self, url):
+        self.url, self.held, self.names, self.size, self.sha, self.sent = url, bytearray(), [], 0, hashlib.sha256(), 0.0
+        self.attempt = uuid.uuid4().hex  # a rerun's block of the same name would be taken for this one
+
+    def put(self, query, data):
+        time.sleep(max(0.0, self.sent + PACE - time.monotonic()))
+        self.sent = time.monotonic()
+        status, _ = send(f"{self.url}&{query}", {"Content-Type": "application/octet-stream"}, "PUT", data)
+        if status != 201:
+            fail(f"the forge refused block {len(self.names)} of {len(data)} bytes (HTTP {status})")
+
+    def block(self, data):
+        name = f"{self.attempt}-{len(self.names):06d}"
+        self.put(f"comp=block&blockid={name}", data)
+        self.names.append(name)
+        self.size += len(data)
+        self.sha.update(data)
+
+    def write(self, data):
+        self.held += data
+        while len(self.held) >= BLOCK:
+            self.block(bytes(self.held[:BLOCK]))
+            del self.held[:BLOCK]
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def finish(self):
+        if self.held:
+            self.block(bytes(self.held))
+        latest = "".join(f"<Latest>{n}</Latest>" for n in self.names)
+        self.put("comp=blocklist", f"<BlockList>{latest}</BlockList>".encode())
+
+
+name, path, started = os.environ["ARTIFACT"], os.environ["ARCHIVE"], time.monotonic()
+if not os.path.isfile(path) or not os.path.getsize(path):
+    fail(f"the build wrote no archive at {path}")
+IDS = ids()
+# The forge keeps whole days, rounded down: a day and a half is one.
+expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=36)
+made = service("CreateArtifact", name=name, version=4, expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+blocks = Blocks(made["signedUploadUrl"])
+with zipfile.ZipFile(blocks, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+    archive.write(path, os.path.basename(path))
+blocks.finish()
+merged, _ = ask("FinalizeArtifact", name=name, size=str(blocks.size), hash=f"sha256:{blocks.sha.hexdigest()}")
+kept = [a.get("size") for a in service("ListArtifacts", name_filter=name).get("artifacts", [])]
+if kept != [str(blocks.size)]:
+    fail(f"the forge holds {name} at {kept} bytes, not {blocks.size} (it answered the merge HTTP {merged})")
+print(f"{name}: {os.path.getsize(path)} bytes kept for a day as {blocks.size}, in {len(blocks.names)} blocks "
+      f"and {time.monotonic() - started:.0f} s")
+'''
+ARTIFACT_UPLOAD_RUN = "python3 -I - <<'PY'\n" + ARTIFACT_UPLOAD_PY.lstrip("\n") + "PY\n"
+
+
+def side_image_pull_request(repo, name, image):
+    """The `pull_request` setting of one side image, checked: its paths and the leg whose image is kept."""
+    where, setting = f"{repo}/{name}: pull_request", image["pull_request"]
+    if not isinstance(setting, dict):
+        raise RenderError(f"{where} must be a mapping")
+    checked_keys(where, setting, {"paths", "archive"}, {"paths"})
+    if "arches" not in image:
+        raise RenderError(f"{where} needs arches, as its builds are one leg per arch")
+    paths = setting["paths"]
+    if (not isinstance(paths, list) or not paths or len(set(map(str, paths))) != len(paths)
+            or not all(isinstance(p, str) and SIDE_IMAGE_PATH.match(p) and not {".", ".."} & set(p.split("/")) for p in paths)):
+        raise RenderError(f"{where}.paths takes a list of plain paths from the repo's root, each once")
+    archive = setting.get("archive")
+    if archive is not None:
+        checked_keys(f"{where}.archive", archive, {"arch", "env"}, {"arch", "env"})
+        if archive["arch"] not in IMAGE_PLATFORMS:
+            raise RenderError(f"{where}.archive.arch must be one of {list(IMAGE_PLATFORMS)}")
+        taken = {"PUBLISH", "IMAGE", "PLATFORM", *image.get("env", {})}
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*_ARCHIVE", str(archive["env"])) or archive["env"] in taken:
+            raise RenderError(f"{where}.archive.env takes a new name ending in _ARCHIVE")
+    return paths, archive
+
+
+def side_image_pull_request_jobs(repo, entry):
+    """By side image that asks for it, the jobs a pull request runs: did its paths change, then a leg per arch."""
+    side = entry.get("side_images", {})
+    if not isinstance(side, dict):
+        return {}  # side_image_jobs refuses it
+    builds = {}
+    for name, image in side.items():
+        if not isinstance(image, dict) or "pull_request" not in image:
+            continue
+        paths, archive = side_image_pull_request(repo, name, image)
+        changed = f"{name}-changed"
+        jobs = {changed: {
+            "if": SIDE_CHANGED_IF,
+            "runs-on": runs_on("medium"),
+            "timeout-minutes": 5,
+            "outputs": {"build": "${{ steps.changed.outputs.build }}"},
+            "steps": [{
+                "name": f"Does this pull request change the {name} images",
+                "id": "changed",
+                "env": {**GIT_AUTH, "REPO_URL": CHECKOUT["env"]["REPO_URL"], "SHA": "${{ github.sha }}",
+                        "NAME": name, "PATHS": " ".join(paths)},
+                "run": SIDE_CHANGED_RUN,
+            }],
+        }}
+        for arch, platform in IMAGE_PLATFORMS.items():
+            jobs[f"{name}-pr-{arch}"] = {
+                "needs": changed,
+                # A check that failed said nothing, so its legs build: only its `false` skips them.
+                "if": f"!cancelled() && {SIDE_CHANGED_IF} && needs.{changed}.outputs.build != 'false'",
+                "runs-on": runs_on("heavy", arch),
+                "timeout-minutes": image["timeout"],
+                "steps": side_build_steps(repo, name, image, arch, platform, archive),
+            }
+        builds[name] = jobs
+    return builds
+
+
+def side_build_steps(repo, name, image, arch, platform, archive):
+    build = {
+        "name": f"Build the {name} images for {platform} and publish nothing",
+        "env": {"PUBLISH": "false", "IMAGE": f"{FORGE_REGISTRY}/dlepaux/{repo}", **image.get("env", {}), "PLATFORM": platform},
+        "run": f"{BUILD_IMAGE} {name}",
+    }
+    if not archive or archive["arch"] != arch:
+        return [CHECKOUT, build]
+    kept = {"ARCHIVE": "${{ steps.archive.outputs.path }}"}
+    build["env"][archive["env"]] = kept["ARCHIVE"]
+    return [
+        CHECKOUT,
+        # On the job's own scratch disk, outside the checkout the build reads.
+        {"name": "Name the archive", "id": "archive",
+         "run": f'dir="$(mktemp -d)"\necho "path=$dir/{name}-{arch}.tar" >> "$GITHUB_OUTPUT"\n'},
+        build,
+        {"name": "Keep the image for a day", "env": {"ARTIFACT": f"{name}-{arch}", **kept}, "run": ARTIFACT_UPLOAD_RUN},
+        {"name": "Remove the archive", "if": "always()", "env": kept,
+         "run": '[ -z "$ARCHIVE" ] || rm -rf -- "$(dirname "$ARCHIVE")"\n'},
+    ]
+
+
+SIDE_GATHER_RUN = '''for side in $SIDE_IMAGES; do
+  case "$EVENT:$side" in
+    push:* | workflow_dispatch:*) ;; # main builds its own images past this gate, in jobs that go red themselves
+    pull_request:*:arm64=success:x64=success) ;;
+    pull_request:*:changed=success:build=false:arm64=skipped:x64=skipped) ;;
+    *) echo "::error::on $EVENT the side image $side was neither built nor left unchanged"; failed=1 ;;
+  esac
+done
+'''
+
+
+def gather_side_builds(repo, gates, side_builds):
+    """The gathering gate, waiting on a pull request's side image builds too: red unless each was built, or
+    skipped because its paths did not change."""
+    gathering = [g for g, spec in gates.items() if spec["steps"][0].get("name") == GATHER_STEP]
+    if len(gathering) != 1:
+        raise RenderError(f"{repo}: a side image's pull_request needs one gathering gate to hold its result")
+    gate = gates[gathering[0]]
+    step = gate["steps"][0]
+    sides = " ".join(
+        f"{name}:changed=${{{{ needs.{name}-changed.result }}}}:build=${{{{ needs.{name}-changed.outputs.build }}}}"
+        + "".join(f":{arch}=${{{{ needs.{name}-pr-{arch}.result }}}}" for arch in IMAGE_PLATFORMS)
+        for name in side_builds)
+    step = {**step, "env": {**step["env"], "SIDE_IMAGES": sides, "EVENT": "${{ github.event_name }}"},
+            "run": step["run"].replace("failed=0\n", "failed=0\n" + SIDE_GATHER_RUN, 1)}
+    needs = needs_list(gate) + [job for builds in side_builds.values() for job in builds]
+    return {**gates, gathering[0]: {**gate, "needs": needs, "steps": [step]}}
 
 
 def images_workflow(repo, entry, deploy_step_run):

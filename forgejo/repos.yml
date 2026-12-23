@@ -810,8 +810,8 @@ jidoka:
       # bash on a missing script exits 127, so the step fails closed if the check is ever removed (HL-1308).
       - name: No file memory
         run: bash .claude/memory-check.sh
-      # build-image.sh's wiring, with a stand-in docker (JID-61): it builds nothing, so it runs on a pull
-      # request too, where the sandbox job never does.
+      # build-image.sh's wiring, with a stand-in docker (JID-61): it builds nothing, so it runs on every pull
+      # request, where the sandbox images build only when their own files change (HL-1424).
       - name: Build script
         run: dev/image/build-script-check.sh
       # dev/gate.sh's own proof, with a stand-in cargo (JID-121). HL-1252's split dropped it; HL-1265 puts it back.
@@ -884,17 +884,25 @@ jidoka:
       # does a dispatch on main of a commit whose push run was green, as each jidoka-web release makes.
       tested_tree: true
   image_timeout: 45
-  # The executor's sbx templates (JID-61, JID-407), built beside the server's on every push to main and
-  # not on a pull request: build-image.sh sandbox builds $IMAGE-sbx-runner and -sbx-runner-ca (jidoka.lab's
+  # The executor's sbx templates (JID-61, JID-407), built beside the server's on every push to main:
+  # build-image.sh sandbox builds $IMAGE-sbx-runner and -sbx-runner-ca (jidoka.lab's
   # CA built in, from the repo variable homelab sets) on each arch and pushes them by digest, and
   # build-image.sh sandbox-merge joins the legs under sha-<commit>, so an x86 executor host pulls its own
   # entry (JID-103, HL-1350). The deploy does not wait on them, as srv-apps runs none of them.
+  # A pull request that changes one of the paths builds both arches too, with PUBLISH false and no registry
+  # token, and quality waits on them (HL-1424): every executor host installs main's template by itself, so a
+  # broken one must be red before its merge. With PUBLISH false, build-image.sh sandbox pushes nothing and
+  # saves the runner's image at SANDBOX_ARCHIVE when that is set (JID-549), kept for a day as the run's artifact
+  # sandbox-arm64, for the Mac to load.
   side_images:
     sandbox:
       timeout: 45
       arches: [arm64, x64]
       env:
         JIDOKA_LAB_CA_PEM: ${{ vars.JIDOKA_LAB_CA_PEM }}
+      pull_request:
+        paths: [sandbox/runner/, .forgejo/build-image.sh, .forgejo/workflows/ci.yml]
+        archive: {arch: arm64, env: SANDBOX_ARCHIVE}
   deploy_url: https://apps.webhook.lepaux.com/deploy
   registry: forge
 chat-model:

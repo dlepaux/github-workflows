@@ -48,8 +48,15 @@ def work(job):
 
 
 def checkouts(job):
-    """The steps that check the repo out. The tree check's fetch reads commits only (HL-1259)."""
-    return [s for s in job["steps"] if "git init" in (s.get("run") or "") and s.get("id") != "tree"]
+    """The steps that check the repo out. The tree check (HL-1259) and a side image's path check (HL-1424)
+    fetch commits and check nothing out."""
+    return [s for s in job["steps"] if "git init" in (s.get("run") or "") and s.get("id") not in ("tree", "changed")]
+
+
+def side_pull_request_jobs(entry):
+    """The jobs a pull request alone runs, by the side images that ask for them (HL-1424)."""
+    return {f"{name}{job}" for name, side in entry.get("side_images", {}).items() if "pull_request" in side
+            for job in ("-changed", "-pr-arm64", "-pr-x64")}
 
 
 def ends(entry):
@@ -185,6 +192,8 @@ for repo, wf in rendered.items():
             check(f"{repo}/{job_id}: guard pinned", job.get("if") == pinned.get(plain(job_id), PUBLISHERS[plain(job_id)]))
         elif table[repo]["family"] == "image" and plain(job_id) in ("image", *table[repo].get("side_images", {})):
             continue  # Their own cases are below: these jobs publish, behind the gates.
+        elif job_id in side_pull_request_jobs(table[repo]):
+            continue  # HL-1424's own cases are below: they run on a pull request alone, and hold nothing.
         elif table[repo]["family"] != "pages":
             # A gate runs on the pull request, so only the read-only install token may reach it.
             names = set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(job)))
@@ -728,7 +737,8 @@ check("a heavy-any gate runs on ci-heavy-any and names no arch",
 # gate each fail it, as its own step decides with the forge's results put in.
 jidoka = rendered["jidoka"]["jobs"]
 gather = jidoka["quality"]
-check("jidoka: quality gathers lint, test and extras, past the tree check", gather["needs"] == ["tree", "lint", "test", "extras"])
+check("jidoka: quality gathers lint, test and extras, past the tree check, and a pull request's sandbox builds (HL-1424)",
+      gather["needs"] == ["tree", "lint", "test", "extras", "sandbox-changed", "sandbox-pr-arm64", "sandbox-pr-x64"])
 check("jidoka: quality always runs", gather["if"] == "always()")
 check("jidoka: quality runs nothing of the repo's", checkouts(gather) == [] and len(gather["steps"]) == 1)
 check("jidoka: the image needs quality alone", jidoka["image"]["needs"] == "quality")
@@ -762,12 +772,25 @@ check("jidoka: lint runs the memory check, failing closed (HL-1308)",
       len(memory_step) == 1 and memory_step[0]["run"] == "bash .claude/memory-check.sh")
 
 
+# A pull request that left the sandbox's files alone, and main's push, where its pull request jobs are skipped.
+UNCHANGED = ("pull_request", {"sandbox-changed": "success", "sandbox-pr-arm64": "skipped", "sandbox-pr-x64": "skipped"}, "false")
+ON_PUSH = ("push", {"sandbox-changed": "skipped", "sandbox-pr-arm64": "skipped", "sandbox-pr-x64": "skipped"}, "")
+
+
+def tested_gather_exit(job, results, tested, side=ON_PUSH):
+    event, side_results, build = side
+    step, results = job["steps"][0], {**results, **side_results}
+    def put_in(value):
+        value = re.sub(r"\$\{\{ needs\.([a-z0-9-]+)\.result \}\}", lambda m: results[m.group(1)], value)
+        return value.replace("${{ needs.sandbox-changed.outputs.build }}", build).replace("${{ github.event_name }}", event)
+    env = {**{k: put_in(v) for k, v in step["env"].items()}, "TESTED": tested,
+           "TESTED_RUN": "https://forge.test/dlepaux/x/actions/runs/7/jobs/3", "PATH": os.environ["PATH"]}
+    return subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True, env=env)
+
+
 def gather_exit(job, results):
     """The gathering step, run as the runner would, with the forge's results for its needs put in."""
-    step = job["steps"][0]
-    env = re.sub(r"\$\{\{ needs\.([a-z]+)\.result \}\}", lambda m: results[m.group(1)], step["env"]["RESULTS"])
-    return subprocess.run(["bash", "-e", "-c", step["run"]], env={"RESULTS": env, "TESTED": "", "PATH": os.environ["PATH"]},
-                          capture_output=True, text=True)
+    return tested_gather_exit(job, results, "")
 
 
 green = {"lint": "success", "test": "success", "extras": "success"}
@@ -796,14 +819,6 @@ check("jidoka: the tree check reads with the run's own token, which holds no wri
       tree_step["env"]["RUN_TOKEN"] == "${{ github.token }}" and "secrets." not in yaml.safe_dump(tree))
 check("jidoka: quality trusts a yes only from a tree check that succeeded",
       gather["steps"][0]["env"]["TESTED"] == "${{ needs.tree.result == 'success' && needs.tree.outputs.tested || '' }}")
-
-
-def tested_gather_exit(job, results, tested):
-    step = job["steps"][0]
-    env = re.sub(r"\$\{\{ needs\.([a-z]+)\.result \}\}", lambda m: results[m.group(1)], step["env"]["RESULTS"])
-    return subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True, env={
-        "RESULTS": env, "TESTED": tested, "TESTED_RUN": "https://forge.test/dlepaux/x/actions/runs/7/jobs/3",
-        "PATH": os.environ["PATH"]})
 
 
 skipped = {"lint": "skipped", "test": "skipped", "extras": "skipped"}
@@ -1070,6 +1085,9 @@ def evaluate(expr, event, ref, needs, results, versions, latests=None):
     # HL-1259's tree check: what it answered, when it succeeded; a skipped job has no outputs.
     py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.tested",
                 lambda m: need(m, lambda j: TREE_SAYS if results.get(j) == "success" else ""), py)
+    # HL-1424's path check, the same way.
+    py = re.sub(r"needs\.([a-z0-9-]+)\.outputs\.build",
+                lambda m: need(m, lambda j: CHANGED_SAYS if results.get(j) == "success" else ""), py)
     for word, value in (("github.event_name", repr(event)), ("github.ref", repr(ref)), ("always()", "True"),
                         ("!cancelled()", "True"), ("!=", " != "),
                         ("&&", " and "), ("||", " or ")):
@@ -1105,6 +1123,7 @@ def run(wf, event, ref, outcome):
 
 
 TREE_SAYS = ""  # The tree check's answer in every run below but its own cases' (HL-1259).
+CHANGED_SAYS = "true"  # And a side image's path check's (HL-1424).
 RUNS = (("push", "refs/heads/main"), ("pull_request", "refs/pull/7/head"), ("schedule", "main"),
         ("workflow_dispatch", "refs/heads/main"), ("workflow_dispatch", "refs/heads/forge-ci"))
 OUTCOMES = list(itertools.product(("success", "failure"), (("success", "1.2.3"), ("success", ""), ("failure", "")),
@@ -1420,6 +1439,313 @@ for says, event, ref, gates_run in (("true", "push", "refs/heads/main", False), 
         check(f"jidoka: on {event} with the tree check saying {says or 'no'}, main still builds and deploys",
               results["image"] == "success" and results["deploy"] == "success")
 TREE_SAYS = ""
+
+# HL-1424: a side image that asks for it is built by a pull request that changes its paths. A pull request's
+# code runs in those jobs, so all each may hold is written out here, not read from the renderer.
+SIDE_ENV = {"PUBLISH": "false", "IMAGE": "forgejo.lepaux.com/dlepaux/jidoka",
+            "JIDOKA_LAB_CA_PEM": "${{ vars.JIDOKA_LAB_CA_PEM }}"}
+SIDE_JOBS = ("sandbox-changed", "sandbox-pr-arm64", "sandbox-pr-x64")
+SANDBOX_PATHS = ["sandbox/runner/", ".forgejo/build-image.sh", ".forgejo/workflows/ci.yml"]
+check("only jidoka's sandbox builds on a pull request",
+      {r: side_pull_request_jobs(e) for r, e in table.items() if side_pull_request_jobs(e)} == {"jidoka": set(SIDE_JOBS)})
+for wf_name, jobs in (("jidoka", rendered["jidoka"]["jobs"]), ("jidoka on the forge", jidoka_wf["jobs"])):
+    for job_id in SIDE_JOBS:
+        text = yaml.safe_dump(jobs[job_id])
+        check(f"{wf_name}/{job_id}: a pull request's job names no secret, registry user or login",
+              not re.search(r"secrets|FORGE_REGISTRY|FORGE_PACKAGE|GHCR|DEPLOY_KEY|docker login", text, re.I))
+        # The checkout's own token, which every gate has, and no other context's.
+        check(f"{wf_name}/{job_id}: its expressions read nothing else",
+              set(re.findall(r"\$\{\{ (.*?) \}\}", text)) <= {
+                  "github.server_url", "github.repository", "github.token", "github.ref", "github.sha",
+                  "vars.JIDOKA_LAB_CA_PEM", "steps.changed.outputs.build", "steps.archive.outputs.path"})
+        check(f"{wf_name}/{job_id}: no env on the job, where every step would read it", "env" not in jobs[job_id])
+    for arch, platform, extra in (("arm64", "linux/arm64", {"SANDBOX_ARCHIVE": "${{ steps.archive.outputs.path }}"}),
+                                  ("x64", "linux/amd64", {})):
+        leg = jobs[f"sandbox-pr-{arch}"]
+        build = [s for s in leg["steps"] if s.get("run") == f"{rr.BUILD_IMAGE} sandbox"]
+        check(f"{wf_name}: the {arch} build is told to publish nothing, and nothing more than this",
+              len(build) == 1 and build[0]["env"] == {**SIDE_ENV, "PLATFORM": platform, **extra})
+        check(f"{wf_name}: the {arch} build is on its own hardware, after the path check",
+              leg["runs-on"] == ["self-hosted", arch, "ci-heavy"] and leg["needs"] == "sandbox-changed")
+        check(f"{wf_name}: the {arch} build hands no digest on", "outputs" not in leg)
+        check(f"{wf_name}: the {arch} build checks the pull request's head out", len(checkouts(leg)) == 1
+              and leg["steps"][0]["env"]["SHA"] == "${{ github.sha }}")
+    check(f"{wf_name}: the x64 leg keeps nothing", len(jobs["sandbox-pr-x64"]["steps"]) == 2)
+    kept = jobs["sandbox-pr-arm64"]["steps"]
+    check(f"{wf_name}: the arm64 leg keeps its image, then removes the archive whatever happened",
+          [s["name"] for s in kept[1:]] == ["Name the archive", "Build the sandbox images for linux/arm64 and publish nothing",
+                                            "Keep the image for a day", "Remove the archive"]
+          and [s.get("if") for s in kept] == [None] * 4 + ["always()"]
+          and kept[3]["env"] == {"ARTIFACT": "sandbox-arm64", "ARCHIVE": "${{ steps.archive.outputs.path }}"})
+    check(f"{wf_name}: no job past the gates waits on a pull request's builds",
+          all(not set(SIDE_JOBS) & set(needs_of(job)) for j, job in jobs.items()
+              if j not in ("quality", "sandbox-pr-arm64", "sandbox-pr-x64")))
+
+# Main's jobs are the ones it has without the setting: only quality differs, by what it waits on.
+without = copy.deepcopy(table["jidoka"])
+del without["side_images"]["sandbox"]["pull_request"]
+without = yaml.safe_load(rr.render_repo("jidoka", without, DEPLOY))["jobs"]
+check("jidoka: the setting adds three jobs and leaves every other as it was, but quality",
+      {j: job for j, job in rendered["jidoka"]["jobs"].items() if j not in (*SIDE_JOBS, "quality")}
+      == {j: job for j, job in without.items() if j != "quality"} and "SIDE_IMAGES" not in yaml.safe_dump(without))
+
+# Quality's verdict on a pull request, by what the path check and the two builds ended as.
+greens = {"lint": "success", "test": "success", "extras": "success"}
+RESULTS = ("success", "failure", "cancelled", "skipped")
+for changed, build, arm64, x64 in itertools.product(RESULTS, ("true", "false", "", "False"), RESULTS, RESULTS):
+    ran = tested_gather_exit(gather, greens, "", ("pull_request", dict(zip(SIDE_JOBS, (changed, arm64, x64))), build))
+    want = ((arm64, x64) == ("success", "success")
+            or (changed, build, arm64, x64) == ("success", "false", "skipped", "skipped"))
+    if (ran.returncode == 0) is not want or (not want and "neither built nor left unchanged" not in ran.stdout):
+        check(f"jidoka: quality with the path check {changed} saying {build!r}, arm64 {arm64}, x64 {x64} is {'green' if want else 'red'}", False)
+        break
+else:
+    check("jidoka: quality is green on a pull request only when both arches were built, or a sure no skipped both", True)
+check("jidoka: an unchanged sandbox does not hide a red gate",
+      tested_gather_exit(gather, {**greens, "test": "failure"}, "", UNCHANGED).returncode != 0)
+for event, want in (("push", True), ("workflow_dispatch", True), ("schedule", False), ("", False)):
+    check(f"jidoka: quality on {event or 'no event'} {'passes' if want else 'fails'} with no pull request build",
+          (tested_gather_exit(gather, greens, "", (event, *ON_PUSH[1:])).returncode == 0) is want)
+
+# The same through the forge's own rules: which jobs run, and what main does past a pull request's skip.
+for says, broken, event, ref, built in (
+    ("true", None, "pull_request", "refs/pull/7/head", "success"),
+    ("false", None, "pull_request", "refs/pull/7/head", "skipped"),
+    ("false", "sandbox-changed", "pull_request", "refs/pull/7/head", "success"),  # a check that died builds
+    ("", None, "pull_request", "refs/pull/7/head", "success"),
+    ("false", None, "push", "refs/heads/main", "skipped"),
+    ("false", None, "workflow_dispatch", "refs/heads/main", "skipped"),
+    ("false", None, "workflow_dispatch", "refs/heads/feature", "skipped"),
+):
+    for TREE_SAYS in ("", "true"):
+        CHANGED_SAYS = says
+        def outcome(job_id):
+            return ("failure" if job_id == broken else "success"), ""
+        results, _ = run(jidoka_wf, event, ref, outcome)
+        where = f"jidoka: on {event} {ref}, the path check {'failing' if broken else 'saying ' + repr(says)}, the tree check {TREE_SAYS!r}"
+        check(f"{where}: a pull request's builds end {built}", results["sandbox-pr-arm64"] == results["sandbox-pr-x64"] == built)
+        main = "success" if ref == "refs/heads/main" else "skipped"
+        check(f"{where}: main's own legs and merge end {main}",
+              results["sandbox-arm64"] == results["sandbox-x64"] == results["sandbox"] == main)
+TREE_SAYS, CHANGED_SAYS = "", "true"
+
+# The path check itself, run against real repos. Forge-like: a filter is served, and the workspace starts empty.
+changed_step = rendered["jidoka"]["jobs"]["sandbox-changed"]["steps"][0]
+check("jidoka: the path check is told the paths", changed_step["env"]["PATHS"].split() == SANDBOX_PATHS)
+with tempfile.TemporaryDirectory() as side_dir:
+    src = f"{side_dir}/src"
+    for d in ("sandbox/runner", "sandbox/runner-notes", ".forgejo/workflows"):
+        os.makedirs(f"{src}/{d}")
+    git_in(src, "init", "-q", "-b", "main")
+    git_in(src, "config", "uploadpack.allowFilter", "true")
+    git_in(src, "config", "uploadpack.allowAnySHA1InWant", "true")
+    for name in ("sandbox/runner/Dockerfile", ".forgejo/build-image.sh", ".forgejo/workflows/ci.yml", "a"):
+        root_sha = commit_file(src, name, "1")
+
+    def on(branch, base, *files):
+        git_in(src, "checkout", "-q", "-B", branch, base)
+        for name, text in files:
+            commit_file(src, name, text)
+        return git_in(src, "rev-parse", "HEAD")
+
+    def says(sha, seed=False, url=None, paths=None):
+        work = tempfile.mkdtemp(dir=side_dir)
+        if seed:
+            open(f"{work}/left-over", "w").close()
+        out = f"{work}.out"
+        open(out, "w").close()
+        done = subprocess.run(["bash", "-e", "-c", changed_step["run"]], cwd=work, capture_output=True, text=True, env={
+            "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "0", "NAME": "sandbox",
+            "REPO_URL": url or f"file://{src}", "SHA": sha, "PATHS": paths or changed_step["env"]["PATHS"], "GITHUB_OUTPUT": out})
+        return done.returncode, open(out).read()
+
+    BUILD, SKIP = (0, "build=true\n"), (0, "build=false\n")
+    other = on("other", root_sha, ("a", "2"), ("b", "2"))
+    check("paths: commits that leave them alone skip", says(other) == SKIP)
+    check("paths: a name that only starts like one skips", says(on("near", root_sha, ("sandbox/runner-notes/x", "1"))) == SKIP)
+    for path in ("sandbox/runner/Dockerfile", ".forgejo/build-image.sh", ".forgejo/workflows/ci.yml", "sandbox/runner/new"):
+        check(f"paths: {path} changed builds", says(on("one", root_sha, (path, "2"))) == BUILD)
+    first = on("several", root_sha, ("sandbox/runner/Dockerfile", "2"), ("a", "3"), ("b", "3"))
+    check("paths: a change in the first of several commits builds", says(first) == BUILD)
+    git_in(src, "checkout", "-q", "-B", "moved-file", root_sha)
+    git_in(src, "mv", "sandbox/runner/Dockerfile", "sandbox/runner/Containerfile")
+    git_in(src, "commit", "-q", "-m", "mv")
+    check("paths: a file renamed under one builds", says(git_in(src, "rev-parse", "HEAD")) == BUILD)
+    git_in(src, "checkout", "-q", "-B", "gone", root_sha)
+    git_in(src, "rm", "-q", "-r", "sandbox/runner")
+    git_in(src, "commit", "-q", "-m", "rm")
+    check("paths: a path the head no longer holds builds", says(git_in(src, "rev-parse", "HEAD")) == BUILD)
+    check("paths: a path no commit ever held builds, so a typo never skips", says(other, paths="sandbox/runer/") == BUILD)
+    # Main moves on, and changes the sandbox itself.
+    git_in(src, "checkout", "-q", "main")
+    moved_main = commit_file(src, "sandbox/runner/Dockerfile", "3")
+    check("paths: main's own change since is not the pull request's", says(other) == SKIP)
+    check("paths: rebased past it, a pull request that leaves them alone skips", says(on("re", "main", ("a", "2"))) == SKIP)
+    check("paths: rebased past it, one that changes them builds",
+          says(on("re2", "main", (".forgejo/build-image.sh", "9"), ("a", "9"))) == BUILD)
+    git_in(src, "checkout", "-q", "-B", "merged", other)
+    git_in(src, "merge", "-q", "--no-ff", "-m", "m", "main")
+    check("paths: with main merged in, one that leaves them alone skips", says(git_in(src, "rev-parse", "HEAD")) == SKIP)
+    check("paths: a head already in main builds", says(moved_main) == BUILD)
+    git_in(src, "checkout", "-q", "--orphan", "alone")
+    git_in(src, "commit", "-q", "-m", "alone")
+    check("paths: a head that shares nothing with main builds", says(git_in(src, "rev-parse", "HEAD")) == BUILD)
+    check("paths: a commit the forge does not hold builds", says("0" * 39 + "1") == BUILD)
+    check("paths: a fetch that fails builds", says(other, url=f"file://{side_dir}/nowhere") == BUILD)
+    check("paths: a workspace that is not empty builds", says(other, seed=True) == BUILD)
+
+# The artifact's upload, against a forge that answers as Forgejo 17.0.4 does behind its nginx: a body over
+# 1 MiB is refused, blocks are joined by the list alone, and a run's token names its run and job.
+import base64, hashlib, io, time, zipfile
+keep_step = rendered["jidoka"]["jobs"]["sandbox-pr-arm64"]["steps"][3]
+
+
+class FakeArtifacts(http.server.BaseHTTPRequestHandler):
+    seen, blocks, body, puts = [], {}, b"", []
+    lose, busy, lost_answer, drop = 0, 0, False, False
+
+    def answer(self, code, body):
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(_tjson.dumps(body).encode())
+
+    def do_POST(self):
+        cls, method = FakeArtifacts, self.path.rsplit("/", 1)[1]
+        asked = _tjson.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        cls.seen.append((method, asked))
+        if self.headers.get("Authorization") != f"Bearer {RUNTIME_TOKEN}" or asked["workflow_run_backend_id"] != "41":
+            return self.answer(401, {})
+        if method == "CreateArtifact":
+            return self.answer(200, {"ok": True, "signedUploadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/up?sig=s3cret"})
+        if method == "FinalizeArtifact" and cls.lost_answer:
+            return self.answer(500, {})  # as a second finalize is, once the first took the block list
+        if method == "FinalizeArtifact":
+            return self.answer(200, {"ok": True, "artifactId": "9"})
+        return self.answer(200, {"artifacts": [{"name": asked["name_filter"], "size": str(len(cls.body) - cls.lose)}]})
+
+    def do_PUT(self):
+        cls, query = FakeArtifacts, dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if cls.drop:
+            return self.connection.close()
+        if cls.busy:
+            cls.busy -= 1
+            return self.answer(429, {})
+        cls.puts.append(time.monotonic())
+        if len(data) > 1024 * 1024:
+            return self.answer(413, {})
+        if query.get("comp") == "block":
+            cls.blocks[query["blockid"]] = data
+        else:
+            cls.body = b"".join(cls.blocks[n] for n in re.findall(r"<Latest>([^<]*)</Latest>", data.decode()))
+        self.answer(201, "ok")
+
+    def log_message(self, *a):
+        pass
+
+
+scope = base64.urlsafe_b64encode(b'{"scp": "Actions.Results:41:77", "TaskID": 5}').decode().rstrip("=")
+RUNTIME_TOKEN = f"e30.{scope}.sig"
+with tempfile.TemporaryDirectory() as up_dir:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeArtifacts)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    image = os.urandom(2_500_000)  # three blocks of what a zip cannot shrink
+    with open(f"{up_dir}/sandbox-arm64.tar", "wb") as f:
+        f.write(image)
+
+    # Its two waits, for a busy forge and for a lost one, are cut out of the script, not waited for.
+    waits = ("PAUSE = 5\n", "time.sleep(10)")
+    check("artifact: the upload waits where these cases cut the wait", all(keep_step["run"].count(w) == 1 for w in waits))
+    hurried = keep_step["run"].replace(waits[0], "PAUSE = 0\n").replace(waits[1], "time.sleep(0)")
+
+    def keep(path=f"{up_dir}/sandbox-arm64.tar", token=RUNTIME_TOKEN, **forge):
+        for key, value in {"seen": [], "blocks": {}, "body": b"", "puts": [], "lose": 0, "busy": 0,
+                           "lost_answer": False, "drop": False, **forge}.items():
+            setattr(FakeArtifacts, key, value)
+        return subprocess.run(["bash", "-e", "-c", hurried], capture_output=True, text=True, env={
+            "PATH": os.environ["PATH"], "ARTIFACT": "sandbox-arm64", "ARCHIVE": path, "ACTIONS_RUNTIME_TOKEN": token,
+            "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{server.server_address[1]}/"})
+
+    done = keep()
+    check(f"artifact: an image past the proxy's 1 MiB is kept ({done.stdout[-200:]}{done.stderr[-300:]})", done.returncode == 0)
+    if done.returncode == 0:
+        with zipfile.ZipFile(io.BytesIO(FakeArtifacts.body)) as kept_zip:
+            check("artifact: it unzips to the image, byte for byte",
+                  kept_zip.namelist() == ["sandbox-arm64.tar"] and kept_zip.read("sandbox-arm64.tar") == image)
+        asked = dict(FakeArtifacts.seen)
+        check("artifact: it names the run and the job of its token",
+              all((a["workflow_run_backend_id"], a["workflow_job_run_backend_id"]) == ("41", "77") for a in asked.values()))
+        check("artifact: the forge is given its size and hash", asked["FinalizeArtifact"]["size"] == str(len(FakeArtifacts.body))
+              and asked["FinalizeArtifact"]["hash"] == "sha256:" + hashlib.sha256(FakeArtifacts.body).hexdigest())
+        # Forgejo keeps int(hours / 24) days.
+        import datetime
+        left = datetime.datetime.fromisoformat(asked["CreateArtifact"]["expires_at"].replace("Z", "+00:00")) \
+            - datetime.datetime.now(datetime.timezone.utc)
+        check("artifact: it is kept one day", int(left.total_seconds() / 3600 / 24) == 1)
+        # Four requests, three gaps: unpaced they take a few milliseconds.
+        puts = FakeArtifacts.puts
+        check("artifact: its blocks are paced under the proxy's rate", len(puts) == 4 and puts[-1] - puts[0] > 0.3)
+    first_ids = set(FakeArtifacts.blocks)
+    done = keep(busy=3)
+    check("artifact: a busy proxy is waited out", done.returncode == 0 and len(FakeArtifacts.body) > len(image))
+    check("artifact: a second upload takes block names of its own", first_ids and not first_ids & set(FakeArtifacts.blocks))
+    check("artifact: a merge whose answer was lost is kept, as its size says", keep(lost_answer=True).returncode == 0)
+    for name, args, word in (
+        ("a merge that lost a byte", {"lose": 1}, "bytes, not"),
+        ("a build that wrote no archive", {"path": f"{up_dir}/nothing"}, "wrote no archive"),
+        ("a step with no token", {"token": ""}, "no artifact token"),
+        ("a proxy that stays busy", {"busy": 99}, "(HTTP 429)"),
+        ("a forge that hangs up", {"drop": True}, "/up?... is unreachable"),
+        ("a token the forge refuses", {"token": RUNTIME_TOKEN + "x"}, "refused CreateArtifact (HTTP 401)"),
+    ):
+        done = keep(**args)
+        check(f"artifact: {name} is red, and says so", done.returncode == 1 and word in done.stdout and "s3cret" not in done.stdout + done.stderr)
+    server.shutdown()
+
+    # The archive goes with its directory, and a job that never named one still ends clean.
+    name_step, remove_step = (rendered["jidoka"]["jobs"]["sandbox-pr-arm64"]["steps"][i] for i in (1, 4))
+    check("archive: what is removed is what was named", remove_step["env"] == {"ARCHIVE": "${{ steps.archive.outputs.path }}"}
+          and name_step["id"] == "archive")
+    out = f"{up_dir}/named"
+    subprocess.run(["bash", "-e", "-c", name_step["run"]], check=True,
+                   env={"PATH": os.environ["PATH"], "TMPDIR": up_dir, "GITHUB_OUTPUT": out})
+    named = open(out).read().removeprefix("path=").strip()
+    with open(named, "w") as f:
+        f.write("x")
+    removes = lambda path: subprocess.run(["bash", "-e", "-c", remove_step["run"]], cwd=up_dir,
+                                          env={"PATH": os.environ["PATH"], "ARCHIVE": path}).returncode
+    check("archive: its directory is removed, and nothing beside it", removes(named) == 0
+          and not os.path.exists(os.path.dirname(named)) and os.path.exists(f"{up_dir}/sandbox-arm64.tar"))
+    check("archive: with none named, nothing is removed", removes("") == 0 and os.path.exists(f"{up_dir}/sandbox-arm64.tar"))
+
+for name, change, word in (
+    ("no paths", {"paths": None}, "plain paths"),
+    ("an empty list of paths", {"paths": []}, "plain paths"),
+    ("a path twice", {"paths": ["a", "a"]}, "plain paths"),
+    ("a path out of the repo", {"paths": ["../a"]}, "plain paths"),
+    ("an absolute path", {"paths": ["/a"]}, "plain paths"),
+    ("a glob", {"paths": ["sandbox/*"]}, "plain paths"),
+    ("a path with a space", {"paths": ["a b"]}, "plain paths"),
+    ("a key the render does not carry", {"branches": ["main"]}, "does not carry"),
+    ("an archive of no arch", {"archive": {"env": "SANDBOX_ARCHIVE"}}, "missing"),
+    ("an archive of an unknown arch", {"archive": {"arch": "riscv", "env": "SANDBOX_ARCHIVE"}}, "arch must be"),
+    ("an archive that would set PUBLISH", {"archive": {"arch": "arm64", "env": "PUBLISH"}}, "ending in _ARCHIVE"),
+):
+    entry = copy.deepcopy(table["jidoka"])
+    entry["side_images"]["sandbox"]["pull_request"].update(change)
+    refuses(f"a side image's pull_request with {name}", "jidoka", entry, word)
+entry = copy.deepcopy(table["jidoka"])
+del entry["side_images"]["sandbox"]["arches"]
+refuses("a side image's pull_request with no arches", "jidoka", entry, "needs arches")
+entry = copy.deepcopy(table["jidoka"])
+entry["side_images"]["sandbox"]["pull_request"] = True
+refuses("a side image's pull_request that is no mapping", "jidoka", entry, "mapping")
+entry = copy.deepcopy(table["jidoka"])
+del entry["gates"]["quality"]
+refuses("a side image's pull_request with no gathering gate", "jidoka", entry, "one gathering gate")
+entry = copy.deepcopy(table["jidoka"])
+entry["gates"]["sandbox-changed"] = copy.deepcopy(entry["gates"]["lint"])
+refuses("a side image's pull_request job named like a gate", "jidoka", entry, "another job has")
 
 # The forge's leg and merge against a stub docker that logs each call, takes a login only with the
 # token on stdin and into the script's own config, and answers `manifest inspect` as the registry
