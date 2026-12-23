@@ -735,8 +735,8 @@ check("jidoka: lint, test and extras run side by side, each past the tree check 
       all(jidoka[g]["needs"] == "tree" for g in ("lint", "test", "extras")))
 check("jidoka: test keeps a sized runner to itself, on either arch (HL-1257)",
       jidoka["test"]["runs-on"] == ["self-hosted", "ci-sized-any"])
-check("jidoka: test builds with line tables only (HL-1253)",
-      jidoka["test"].get("env") == {"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"})
+check("jidoka: test links with lld on arm64, and leaves the debug level to Cargo.toml (HL-1258)",
+      jidoka["test"].get("env") == {"CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=lld"})
 check("jidoka: extras runs where a browser's libraries are", jidoka["extras"]["runs-on"][-1] == "ci-browser")
 check("jidoka: lint runs on a heavy runner", jidoka["lint"]["runs-on"][-1] == "ci-heavy")
 # Nothing of the one gate it was is lost: each step the one gate ran, in one gate alone and in its order.
