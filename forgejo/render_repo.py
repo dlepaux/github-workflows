@@ -769,9 +769,10 @@ def gather_job(repo, gate_id, gate, gates):
 # trees come from git too: the forge's git/commits and git/trees answers give the commit's sha for its
 # tree's. The status is the combined one, the newest per context, so a re-run still pending is no pass.
 # The status names its run by number (target_url), and the check reads that run back from the forge's
-# Actions: a run of the event asked for, of the head itself, that ended green as a whole. It asks for the
-# head's runs of every event and judges the event itself: Forgejo 17.0.4 filters on the event it
-# recorded, pull_request_sync for a head pushed to an open pull request, though its answer says
+# Actions: a run of ci.yml, of the event asked for, of the head itself, that ended green as a whole. The
+# file is asked for since a status carries only its workflow's `name`, which another file could take. It
+# asks for the head's runs of every event and judges the event itself: Forgejo 17.0.4 filters on the event
+# it recorded, pull_request_sync for a head pushed to an open pull request, though its answer says
 # pull_request. It asks for a page, since the forge ignores a limit without one and answers every run it
 # matches.
 #
@@ -814,6 +815,8 @@ def green_run(number, head, event):
     run = runs[0]
     if run.get("event") != event or run.get("commit_sha") != head:
         return f"run #{number} is a {run.get('event')!r} run of {str(run.get('commit_sha'))[:7]}, not a {event} run of {head[:7]}"
+    if run.get("workflow_id") != "ci.yml":
+        return f"run #{number} of {head[:7]} is of {run.get('workflow_id')!r}, not of ci.yml"
     if run.get("status") != "success":
         return f"run #{number} of {head[:7]} ended {run.get('status')!r}"
     return None

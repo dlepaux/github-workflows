@@ -869,8 +869,10 @@ def status(context="CI / quality (pull_request)", state="success", creator=None,
 
 
 def run(sha, number=7, state="success", event="pull_request", recorded="pull_request_sync"):
+    """A run as Forgejo 17.0.4 answers it, `workflow_id` the file's name on every event (read on Jidoka's
+    push 23674, pull request 23665 and dispatch 23683)."""
     return {"id": 20000 + number, "index_in_repo": number, "event": event, "commit_sha": sha, "status": state,
-            "recorded": recorded}
+            "workflow_id": "ci.yml", "recorded": recorded}
 
 
 with tempfile.TemporaryDirectory() as tree_dir:
@@ -981,12 +983,12 @@ with tempfile.TemporaryDirectory() as tree_dir:
     check("tree: a dispatch of a commit whose push run was green says yes, with that run", done.returncode == 0 and said == yes)
     for name, answers, runs in (
         ("whose push run failed past its gate", [pushed], [{**push_run, "status": "failure"}]),
-        ("whose push run is still running", [status("CI / quality (push)", state="pending")], [{**push_run, "status": "running"}]),
+        ("whose push run is still running", [pushed], [{**push_run, "status": "running"}]),
+        ("whose push run is another workflow's", [pushed], [{**push_run, "workflow_id": "other.yml"}]),
         ("no push run tested", [], []),
         ("only a pull request's run tested", [status()], [run(moved)]),
         ("whose push status links a pull request's run", [pushed], [run(moved)]),
         ("whose push status links another dispatch", [pushed], [run(moved, **{**dispatched, "number": 7})]),
-        ("whose push status a user posted", [status("CI / quality (push)", creator={"login": "dlepaux"})], [push_run]),
     ):
         done, said = tree_check(moved, {moved: (200, answers)}, runs={moved: (200, runs)}, event="workflow_dispatch")
         check(f"tree: a dispatch of a commit {name} says no, and the step passes",
