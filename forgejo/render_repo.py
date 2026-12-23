@@ -764,7 +764,10 @@ def gather_job(repo, gate_id, gate, gates):
 # trees come from git too: the forge's git/commits and git/trees answers give the commit's sha for its
 # tree's. The status is the combined one, the newest per context, so a re-run still pending is no pass.
 # The status names its run by number (target_url), and the check reads that run back from the forge's
-# Actions: a pull request run, of the head itself, that ended green as a whole.
+# Actions: a pull request run, of the head itself, that ended green as a whole. It asks for the head's
+# runs of every event and judges the event itself: Forgejo 17.0.4 filters on the event it recorded,
+# pull_request_sync for a head pushed to an open pull request, though its answer says pull_request. It
+# asks for a page, since the forge ignores a limit without one and answers every run it matches.
 #
 # What the skip gives up: a check whose answer depends on the day, not the tree, such as cargo deny's
 # advisory database, or a runner toolchain that changed since the pull request's run, is not asked again
@@ -794,13 +797,13 @@ def fail(message):
 
 def green_run(number, head):
     """The doubt, if any, about pull request run `number` having tested `head` and ended green."""
-    status, _, body = forge_api(f"actions/runs?event=pull_request&head_sha={head}&limit=50")
+    status, _, body = forge_api(f"actions/runs?head_sha={head}&page=1&limit=50")
     if status != 200:
-        return f"the forge did not list {head[:7]}'s pull request runs (HTTP {status})"
+        return f"the forge did not list {head[:7]}'s runs (HTTP {status})"
     runs = [r for r in json.loads(body).get("workflow_runs") or []
             if isinstance(r, dict) and r.get("index_in_repo") == number]
     if len(runs) != 1:
-        return f"the forge lists {len(runs)} pull request runs #{number} of {head[:7]}"
+        return f"the forge lists {len(runs)} runs #{number} of {head[:7]}"
     run = runs[0]
     if run.get("event") != "pull_request" or run.get("commit_sha") != head:
         return f"run #{number} is a {run.get('event')!r} run of {str(run.get('commit_sha'))[:7]}, not {head[:7]}'s pull request"

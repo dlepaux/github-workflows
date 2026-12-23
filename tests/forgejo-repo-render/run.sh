@@ -827,21 +827,25 @@ def commit_file(repo, name, text):
     return git_in(repo, "rev-parse", "HEAD")
 
 
-import http.server, json as _tjson, threading
+import http.server, json as _tjson, threading, urllib.parse
 
 
 class FakeStatuses(http.server.BaseHTTPRequestHandler):
-    """The forge's combined status, per commit: (HTTP status, the statuses it lists); and its pull
-    request runs, per commit: (HTTP status, the runs it lists)."""
+    """The forge's combined status, per commit: (HTTP status, the statuses it lists); and its runs, per
+    commit: (HTTP status, the runs it lists). Forgejo 17.0.4 filters `event` on the event it recorded,
+    `pull_request_sync` for a head pushed to an open pull request, and answers `pull_request` for it: a
+    query for event=pull_request finds no such run (HL-1259)."""
     answers, runs, asked = {}, {}, []
 
     def do_GET(self):
         FakeStatuses.asked.append((self.path, self.headers.get("Authorization")))
         m = re.fullmatch(r"/api/v1/repos/dlepaux/x/commits/([0-9a-f]{40})/status\?limit=50", self.path)
-        r = re.fullmatch(r"/api/v1/repos/dlepaux/x/actions/runs\?event=pull_request&head_sha=([0-9a-f]{40})&limit=50",
-                         self.path)
-        if r:
-            code, runs = FakeStatuses.runs.get(r.group(1), (404, []))
+        path, _, query = self.path.partition("?")
+        if path == "/api/v1/repos/dlepaux/x/actions/runs":
+            asked = dict(urllib.parse.parse_qsl(query))
+            code, runs = FakeStatuses.runs.get(asked.get("head_sha"), (404, []))
+            runs = [{k: v for k, v in r.items() if k != "recorded"} for r in runs
+                    if asked.get("event") in (None, r["recorded"])]
             body = {"total_count": len(runs), "workflow_runs": runs}
         else:
             code, statuses = FakeStatuses.answers.get(m and m.group(1), (404, []))
@@ -862,8 +866,9 @@ def status(context="CI / quality (pull_request)", state="success", creator=None,
     return {"context": context, "status": state, "creator": creator, "target_url": url}
 
 
-def run(sha, number=7, state="success", event="pull_request"):
-    return {"id": 20000 + number, "index_in_repo": number, "event": event, "commit_sha": sha, "status": state}
+def run(sha, number=7, state="success", event="pull_request", recorded="pull_request_sync"):
+    return {"id": 20000 + number, "index_in_repo": number, "event": event, "commit_sha": sha, "status": state,
+            "recorded": recorded}
 
 
 with tempfile.TemporaryDirectory() as tree_dir:
@@ -911,12 +916,18 @@ with tempfile.TemporaryDirectory() as tree_dir:
     done, said = tree_check(merge, {head: (200, [status(), status("CI / lint (pull_request)")])})
     check("tree: a merge whose tree is its tested head's says yes, with the run that tested it",
           done.returncode == 0 and said == yes)
-    check("tree: it asks the head's statuses, then its pull request runs, with the run's own token",
+    # A limit alone is ignored: without a page, the forge answers every run it has (17 MB on Jidoka).
+    check("tree: it asks the head's statuses, then a page of its runs, with the run's own token",
           FakeStatuses.asked == [(f"/api/v1/repos/dlepaux/x/commits/{head}/status?limit=50", "token run-token"),
-                                 (f"/api/v1/repos/dlepaux/x/actions/runs?event=pull_request&head_sha={head}&limit=50",
+                                 (f"/api/v1/repos/dlepaux/x/actions/runs?head_sha={head}&page=1&limit=50",
                                   "token run-token")])
     done, said = tree_check(head, {head: (200, [status()])})
     check("tree: a fast-forward to a tested head says yes", done.returncode == 0 and said == yes)
+    done, said = tree_check(merge, {head: (200, [status()])}, runs={head: (200, [run(head, recorded="pull_request")])})
+    check("tree: a head tested as its pull request opened says yes", done.returncode == 0 and said == yes)
+    done, said = tree_check(head, {head: (200, [status()])}, runs={head: (200, [
+        run(head, number=8, state="running", event="push", recorded="push"), run(head)])})
+    check("tree: a head's other runs do not hide the one its status names", done.returncode == 0 and said == yes)
     for name, sha, answers in (
         ("a merge past a moved main", moved, {head: (200, [status()])}),
         ("a merge of three parents", octopus, {head: (200, [status()]), o1: (200, [status()])}),
@@ -944,7 +955,7 @@ with tempfile.TemporaryDirectory() as tree_dir:
         ("a head whose run failed as a whole", {head: (200, [run(head, state="failure")])}),
         ("a head whose run is still running", {head: (200, [run(head, state="running")])}),
         ("a head whose run is another commit's", {head: (200, [run(base)])}),
-        ("a head whose run is a push's", {head: (200, [run(head, event="push")])}),
+        ("a head whose run is a push's", {head: (200, [run(head, event="push", recorded="push")])}),
     ):
         done, said = tree_check(merge, {head: (200, [status()])}, runs=runs)
         check(f"tree: {name} says no, and the step passes",
