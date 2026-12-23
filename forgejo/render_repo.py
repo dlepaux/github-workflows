@@ -720,7 +720,7 @@ exit "$failed"
 
 def gather_job(repo, gate_id, gate, gates):
     """A gate that runs nothing of its own: it passes when each gate it gathers succeeded, or, with
-    tested_tree, when main's tree is a pull request head's whose gate already passed (HL-1259)."""
+    tested_tree, when a run already passed that gate on main's very tree (HL-1259)."""
     checked_keys(f"{repo}/{gate_id}", gate, {"gathers", "tested_tree"}, {"gathers"})
     gathered = gate["gathers"]
     if (not isinstance(gathered, list) or not gathered or len(set(gathered)) != len(gathered)
@@ -755,7 +755,12 @@ def gather_job(repo, gate_id, gate, gates):
 # gathering gate passed in its pull request run, and its gates run only when the answer is not a sure
 # yes. Forgejo 17 evaluates a job's `if` on the server once its needs are done (job_emitter.go's
 # prepareJobForEmitting), so a skipped gate takes no runner. The tree job's own `if` skips it on a pull
-# request and a dispatch, where every gate runs.
+# request and on a dispatch of another branch, where every gate runs.
+#
+# A dispatch on main builds a commit again, as each jidoka-web release does to ship its page. Its gates
+# read the commit alone, never that release, so it asks for main's own push run of that very commit in
+# the pull request run's place: the push's status and run, read as below. A dispatch writes no status, so
+# it cannot vouch for another.
 #
 # Every doubt runs the full gate: a fetch, an API answer or a status the check cannot read, a merge of
 # more than two parents, a tree that differs, a gate that did not pass or whose status the forge's own
@@ -764,18 +769,20 @@ def gather_job(repo, gate_id, gate, gates):
 # trees come from git too: the forge's git/commits and git/trees answers give the commit's sha for its
 # tree's. The status is the combined one, the newest per context, so a re-run still pending is no pass.
 # The status names its run by number (target_url), and the check reads that run back from the forge's
-# Actions: a pull request run, of the head itself, that ended green as a whole. It asks for the head's
-# runs of every event and judges the event itself: Forgejo 17.0.4 filters on the event it recorded,
-# pull_request_sync for a head pushed to an open pull request, though its answer says pull_request. It
-# asks for a page, since the forge ignores a limit without one and answers every run it matches.
+# Actions: a run of the event asked for, of the head itself, that ended green as a whole. It asks for the
+# head's runs of every event and judges the event itself: Forgejo 17.0.4 filters on the event it
+# recorded, pull_request_sync for a head pushed to an open pull request, though its answer says
+# pull_request. It asks for a page, since the forge ignores a limit without one and answers every run it
+# matches.
 #
 # What the skip gives up: a check whose answer depends on the day, not the tree, such as cargo deny's
 # advisory database, or a runner toolchain that changed since the pull request's run, is not asked again
 # on main. An advisory published, or a toolchain moved, between the pull request's run and its merge is
-# first seen by the next run that runs the gate, as it would be on any day without one.
+# first seen by the next run that runs the gate, as it would be on any day without one. A dispatch on
+# main is no way to ask again either, once that commit's push run is green.
 TESTED_TREE_JOB = "tree"
 EVENT_READ = re.compile(r"\bgithub\.|\bsecrets\.|\$\{?GITHUB_(?!(ENV|PATH|OUTPUT|STEP_SUMMARY)\b)")
-TESTED_TREE_IF = f"github.event_name == 'push' && {ON_MAIN}"
+TESTED_TREE_IF = f"(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && {ON_MAIN}"
 TESTED_GATE_IF = f"!cancelled() && needs.{TESTED_TREE_JOB}.outputs.tested != 'true'"
 TESTED_TREE_PY = FORGE_CALL_PY + r'''
 import subprocess
@@ -795,8 +802,8 @@ def fail(message):
     sys.exit(0)
 
 
-def green_run(number, head):
-    """The doubt, if any, about pull request run `number` having tested `head` and ended green."""
+def green_run(number, head, event):
+    """The doubt, if any, about `event` run `number` having tested `head` and ended green."""
     status, _, body = forge_api(f"actions/runs?head_sha={head}&page=1&limit=50")
     if status != 200:
         return f"the forge did not list {head[:7]}'s runs (HTTP {status})"
@@ -805,18 +812,15 @@ def green_run(number, head):
     if len(runs) != 1:
         return f"the forge lists {len(runs)} runs #{number} of {head[:7]}"
     run = runs[0]
-    if run.get("event") != "pull_request" or run.get("commit_sha") != head:
-        return f"run #{number} is a {run.get('event')!r} run of {str(run.get('commit_sha'))[:7]}, not {head[:7]}'s pull request"
+    if run.get("event") != event or run.get("commit_sha") != head:
+        return f"run #{number} is a {run.get('event')!r} run of {str(run.get('commit_sha'))[:7]}, not a {event} run of {head[:7]}"
     if run.get("status") != "success":
         return f"run #{number} of {head[:7]} ended {run.get('status')!r}"
     return None
 
 
-def tested_head():
-    """(the pull request run's link, the head) when main's tree is a head's whose gate passed, else None."""
-    sha, context = os.environ["SHA"], os.environ["CONTEXT"]
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        return doubt(f"the run's commit {sha!r} is no sha")
+def pull_request_head(sha):
+    """The pull request head whose tree the pushed commit holds, else None."""
     parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
     if len(parents) > 2:
         return doubt(f"{sha[:7]} merges {len(parents)} parents")
@@ -824,6 +828,21 @@ def tested_head():
     tree, head_tree = git("rev-parse", f"{sha}^{{tree}}"), git("rev-parse", f"{head}^{{tree}}")
     if tree != head_tree:
         return doubt(f"{sha[:7]}'s tree is not its head {head[:7]}'s")
+    return head
+
+
+def tested_head():
+    """(the run's link, the commit it tested) when a run passed the gate on main's very tree, else None."""
+    sha = os.environ["SHA"]
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return doubt(f"the run's commit {sha!r} is no sha")
+    if os.environ["EVENT"] == "workflow_dispatch":
+        head, event = sha, "push"
+    else:
+        head, event = pull_request_head(sha), "pull_request"
+    if not head:
+        return None
+    context = f"{os.environ['GATE']} ({event})"
     status, _, body = forge_api(f"commits/{head}/status?limit=50")
     if status != 200:
         return doubt(f"the forge did not tell {head[:7]}'s statuses (HTTP {status})")
@@ -843,7 +862,7 @@ def tested_head():
     link = re.fullmatch(rf"/{re.escape(os.environ['GITHUB_REPOSITORY'])}/actions/runs/([0-9]+)/jobs/[0-9]+", path)
     if not link:
         return doubt(f"{context} on {head[:7]} links {path!r}, no run of this repo")
-    run_doubt = green_run(int(link.group(1)), head)
+    run_doubt = green_run(int(link.group(1)), head, event)
     if run_doubt:
         return doubt(run_doubt)
     return os.environ["GITHUB_SERVER_URL"].rstrip("/") + path, head
@@ -854,14 +873,14 @@ if found:
     link, head = found
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"tested=true\nrun={link}\n")
-    print(f"{os.environ['SHA'][:7]}'s tree is {head[:7]}'s, whose {os.environ['CONTEXT']} passed: {link}")
+    print(f"{os.environ['SHA'][:7]}'s tree is {head[:7]}'s, whose {os.environ['GATE']} passed: {link}")
 '''
 # The step never fails: an error anywhere is one more doubt, and the gates run.
 TESTED_TREE_RUN = (
     # Rendered into the workflow, where the YAML keeps no comment: the trade-off is said where it is made.
     "# A yes skips main's gates, so a check whose answer depends on the day and not the tree (cargo deny's\n"
     "# advisories, the runner's toolchain) is not asked again on main: an advisory published, or a toolchain\n"
-    "# moved, since the pull request's run is first seen by the next run that runs the gate (HL-1259).\n"
+    "# moved, since that run is first seen by the next run that runs the gate (HL-1259).\n"
     "set -u\n"
     # A workspace that holds anything is not this run's alone: what git finds there is no proof.
     '[ -z "$(ls -A)" ] || { echo "::notice::the workspace is not empty, so main runs its whole gate"; exit 0; }\n'
@@ -872,23 +891,23 @@ TESTED_TREE_RUN = (
     + TESTED_TREE_PY.lstrip("\n") + "PY\n"
 )
 TESTED_GATHER_PASS = """if [ "$TESTED" = true ]; then
-  echo "This tree passed its gate in its pull request's run, $TESTED_RUN, so main did not run it again (HL-1259)"
+  echo "This tree passed its gate in $TESTED_RUN, so main did not run it again (HL-1259)"
   exit 0
 fi
 """
 
 
-def tested_tree_job(context):
+def tested_tree_job(gate_context):
     return {
         "if": TESTED_TREE_IF,
         "runs-on": runs_on("medium"),
         "timeout-minutes": 5,
         "outputs": {"tested": "${{ steps.tree.outputs.tested }}", "run": "${{ steps.tree.outputs.run }}"},
         "steps": [{
-            "name": "Is this tree a tested pull request head's",
+            "name": "Has a run already tested this tree",
             "id": "tree",
             "env": {**GIT_AUTH, "REPO_URL": CHECKOUT["env"]["REPO_URL"], "SHA": "${{ github.sha }}",
-                    "RUN_TOKEN": "${{ github.token }}", "CONTEXT": context},
+                    "RUN_TOKEN": "${{ github.token }}", "EVENT": "${{ github.event_name }}", "GATE": gate_context},
             "run": TESTED_TREE_RUN,
         }],
     }
@@ -917,7 +936,7 @@ def gate_jobs(repo, entry):
     for g in gathered:
         jobs[g] = {"needs": TESTED_TREE_JOB,
                    "if": TESTED_GATE_IF, **jobs[g]}
-    return {TESTED_TREE_JOB: tested_tree_job(f"CI / {tested[0]} (pull_request)"), **jobs}
+    return {TESTED_TREE_JOB: tested_tree_job(f"CI / {tested[0]}"), **jobs}
 
 
 def gate_ends(gates):

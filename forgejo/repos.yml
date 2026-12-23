@@ -880,7 +880,8 @@ jidoka:
         run: cargo test --locked --profile sweep -p jidoka-core --test invariants -- --ignored
     quality:
       gathers: [lint, test, extras]
-      # HL-1259: a merge whose tree is its pull request head's runs none of the three again on main.
+      # HL-1259: a merge whose tree is its pull request head's runs none of the three again on main, nor
+      # does a dispatch on main of a commit whose push run was green, as each jidoka-web release makes.
       tested_tree: true
   image_timeout: 45
   # The executor's sbx templates (JID-61, JID-407), built beside the server's on every push to main and

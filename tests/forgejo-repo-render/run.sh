@@ -780,17 +780,18 @@ for gate in green:
 
 # HL-1259: a push to main whose tree is a pull request head's whose quality passed runs no gate again.
 # Forgejo 17 evaluates a job's `if` on the server once its needs are done (job_emitter.go), so the tree
-# job skips itself on a pull request and a dispatch, and a gate it vouches for skips without a runner.
+# job skips itself on a pull request and another branch's dispatch, and a gate it vouches for skips without a runner.
 tree = jidoka["tree"]
-check("jidoka: the tree check runs on a push to main alone", tree["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+check("jidoka: the tree check runs on a push to main and a dispatch of it alone",
+      tree["if"] == "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'")
 check("jidoka: the tree check takes a light runner, briefly", tree["runs-on"] == ["self-hosted", "arm64", "ci-medium"]
       and tree["timeout-minutes"] == 5)
 check("jidoka: the tree check needs nothing, so it starts the run", "needs" not in tree)
 check("jidoka: a gate skips only on the tree check's yes",
       all(jidoka[g]["if"] == "!cancelled() && needs.tree.outputs.tested != 'true'" for g in ("lint", "test", "extras")))
 tree_step = tree["steps"][0]
-check("jidoka: the tree check trusts quality's pull request status alone",
-      tree_step["env"]["CONTEXT"] == "CI / quality (pull_request)")
+check("jidoka: the tree check trusts quality's status alone, by the run's own event",
+      tree_step["env"]["GATE"] == "CI / quality" and tree_step["env"]["EVENT"] == "${{ github.event_name }}")
 check("jidoka: the tree check reads with the run's own token, which holds no write secret",
       tree_step["env"]["RUN_TOKEN"] == "${{ github.token }}" and "secrets." not in yaml.safe_dump(tree))
 check("jidoka: quality trusts a yes only from a tree check that succeeded",
@@ -897,7 +898,7 @@ with tempfile.TemporaryDirectory() as tree_dir:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     api = f"http://127.0.0.1:{server.server_address[1]}/api/v1"
 
-    def tree_check(sha, answers, repo_url=f"file://{src}", runs=None, seed=False, token="run-token"):
+    def tree_check(sha, answers, repo_url=f"file://{src}", runs=None, seed=False, token="run-token", event="push"):
         """By default each commit the statuses name has one green pull request run, #7."""
         FakeStatuses.answers, FakeStatuses.asked = answers, []
         FakeStatuses.runs = {c: (200, [run(c)]) for c in answers} if runs is None else runs
@@ -908,7 +909,7 @@ with tempfile.TemporaryDirectory() as tree_dir:
         open(out, "w").close()
         done = subprocess.run(["bash", "-e", "-c", tree_step["run"]], cwd=work, capture_output=True, text=True, env={
             "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "0",
-            "REPO_URL": repo_url, "SHA": sha, "RUN_TOKEN": token, "CONTEXT": "CI / quality (pull_request)",
+            "REPO_URL": repo_url, "SHA": sha, "RUN_TOKEN": token, "GATE": "CI / quality", "EVENT": event,
             "GITHUB_OUTPUT": out, "GITHUB_API_URL": api, "GITHUB_REPOSITORY": "dlepaux/x",
             "GITHUB_SERVER_URL": "https://forge.test/"})
         return done, open(out).read()
@@ -970,6 +971,28 @@ with tempfile.TemporaryDirectory() as tree_dir:
     done, said = tree_check(merge, {head: (200, [status()])}, repo_url=f"file://{tree_dir}/nowhere")
     check("tree: a fetch that fails says no, and the step passes",
           done.returncode == 0 and said == "" and "did not finish" in done.stdout)
+    # A dispatch on main builds its head again: the push run of that very commit vouches for it, whatever
+    # shape the commit has, and nothing else does.
+    pushed = status("CI / quality (push)")
+    push_run = run(moved, event="push", recorded="push")
+    dispatched = {"number": 8, "state": "success", "event": "", "recorded": "workflow_dispatch"}
+    done, said = tree_check(moved, {moved: (200, [pushed])}, event="workflow_dispatch",
+                            runs={moved: (200, [run(moved, **dispatched), push_run])})
+    check("tree: a dispatch of a commit whose push run was green says yes, with that run", done.returncode == 0 and said == yes)
+    for name, answers, runs in (
+        ("whose push run failed past its gate", [pushed], [{**push_run, "status": "failure"}]),
+        ("whose push run is still running", [status("CI / quality (push)", state="pending")], [{**push_run, "status": "running"}]),
+        ("no push run tested", [], []),
+        ("only a pull request's run tested", [status()], [run(moved)]),
+        ("whose push status links a pull request's run", [pushed], [run(moved)]),
+        ("whose push status links another dispatch", [pushed], [run(moved, **{**dispatched, "number": 7})]),
+        ("whose push status a user posted", [status("CI / quality (push)", creator={"login": "dlepaux"})], [push_run]),
+    ):
+        done, said = tree_check(moved, {moved: (200, answers)}, runs={moved: (200, runs)}, event="workflow_dispatch")
+        check(f"tree: a dispatch of a commit {name} says no, and the step passes",
+              done.returncode == 0 and said == "" and "runs its whole gate" in done.stdout)
+    done, said = tree_check(merge, {head: (200, [status()])}, event="workflow_dispatch")
+    check("tree: a dispatch does not ask its merge's pull request head", done.returncode == 0 and said == "")
     server.shutdown()
 
 for name, mutate, word in (
@@ -1382,14 +1405,17 @@ for (repo, events), text in forge_renders.items():
 jidoka_wf = yaml.safe_load(forge_renders[next(k for k in forge_renders if k[0] == "jidoka")])
 for says, event, ref, gates_run in (("true", "push", "refs/heads/main", False), ("", "push", "refs/heads/main", True),
                                     ("true", "pull_request", "refs/pull/7/head", True),
-                                    ("true", "workflow_dispatch", "refs/heads/main", True)):
+                                    ("true", "workflow_dispatch", "refs/heads/main", False),
+                                    ("", "workflow_dispatch", "refs/heads/main", True),
+                                    ("true", "workflow_dispatch", "refs/heads/feature", True)):
     TREE_SAYS = says
     results, _ = run(jidoka_wf, event, ref, outcome_of([], "success", ("success", ""), "success"))
-    check(f"jidoka: on {event} with the tree check saying {says or 'no'}, the gates {'run' if gates_run else 'skip'}",
+    on_main = ref == "refs/heads/main"
+    check(f"jidoka: on {event} {ref} with the tree check saying {says or 'no'}, the gates {'run' if gates_run else 'skip'}",
           all((results[g] == "success") is gates_run for g in ("lint", "test", "extras"))
-          and results["tree"] == ("success" if event == "push" else "skipped") and results["quality"] == "success")
-    if event == "push":
-        check(f"jidoka: on a push with the tree check saying {says or 'no'}, main still builds and deploys",
+          and results["tree"] == ("success" if on_main else "skipped") and results["quality"] == "success")
+    if on_main:
+        check(f"jidoka: on {event} with the tree check saying {says or 'no'}, main still builds and deploys",
               results["image"] == "success" and results["deploy"] == "success")
 TREE_SAYS = ""
 
