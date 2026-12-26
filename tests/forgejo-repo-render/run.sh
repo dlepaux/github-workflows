@@ -47,6 +47,11 @@ def work(job):
     return [s for s in job["steps"] if s.get("name") != "Move latest"][-1]
 
 
+def work_move(job):
+    """The step that moves :latest."""
+    return next(s for s in job["steps"] if s.get("name") == "Move latest")
+
+
 def checkouts(job):
     """The steps that check the repo out. The tree check (HL-1259) and a side image's path check (HL-1424)
     fetch commits and check nothing out."""
@@ -281,13 +286,46 @@ for repo, wf in rendered.items():
 # Deploy comes from the docker job only, and carries deploy.yml's step whole.
 for repo, wf in rendered.items():
     deploy = wf["jobs"].get("deploy")
-    check(f"{repo}: deploy matches the table", (deploy is not None) == ("deploy_url" in table[repo]))
+    tested = table[repo].get("release_test", False)
+    check(f"{repo}: deploy matches the table", (deploy is not None) == ("deploy_url" in table[repo] or tested))
     if deploy:
         expected = ["docker", "rebuild"] if table[repo].get("deploy_rebuild") else "docker"
         expected = "image" if table[repo]["family"] == "image" else expected
         expected = [f"{n}-image" for n in table[repo]["images"]] if table[repo]["family"] == "images" else expected
         check(f"{repo}: deploy follows the image", deploy["needs"] == expected)
-        check(f"{repo}: deploy runs deploy.yml's step", deploy["steps"][0]["run"] == DEPLOY)
+        if not tested:
+            check(f"{repo}: deploy runs deploy.yml's step", deploy["steps"][0]["run"] == DEPLOY)
+
+# HL-1295: Jidoka ships only through its release test. Its deploy job runs the repo's own script on the digest
+# this run pushed, under the name and the condition the line and jidoka-web follow, and holds no deploy key.
+check("only jidoka asks for a release test", [r for r, e in table.items() if e.get("release_test")] == ["jidoka"])
+tested_text, tested_jobs = rr.render_repo("jidoka", table["jidoka"], DEPLOY), rendered["jidoka"]["jobs"]
+check("jidoka: nothing reads the deploy key or calls the webhook",
+      "WEBHOOK_DEPLOY_KEY" not in tested_text and "apps.webhook" not in tested_text and DEPLOY.strip() not in tested_text)
+check("jidoka: the deploy job checks its commit out, then runs the release test's script",
+      len(tested_jobs["deploy"]["steps"]) == 2 and checkouts(tested_jobs["deploy"]) == tested_jobs["deploy"]["steps"][:1]
+      and work(tested_jobs["deploy"])["run"] == "python3 -I .forgejo/prove-release.py")
+check("jidoka: the script gets the digest the image job named and the one token, and nothing else",
+      work(tested_jobs["deploy"])["env"] == {"DIGEST": "${{ needs.image.outputs.digest }}",
+                                            "PROVE_DISPATCH_TOKEN": "${{ secrets.PROVE_DISPATCH_TOKEN }}"}
+      and tested_jobs["image"]["outputs"] == {"latest": "${{ steps.latest.outputs.moved }}",
+                                              "digest": "${{ steps.latest.outputs.digest }}"})
+check("jidoka: the image job's move names that digest, and the sandbox's names none",
+      work_move(tested_jobs["image"])["run"] == rr.move_latest_run("forge", names_digest=True)
+      and work_move(tested_jobs["sandbox"])["run"] == rr.move_latest_run("forge"))
+check("jidoka: the token is read once in the file", tested_text.count("secrets.PROVE_DISPATCH_TOKEN") == 1)
+check("jidoka: the deploy job outlasts the script's 120 minutes", tested_jobs["deploy"]["timeout-minutes"] == 130)
+by_webhook = {k: v for k, v in table["jidoka"].items() if k != "release_test"}
+by_webhook["deploy_url"] = "https://example.test/deploy"
+by_webhook_jobs = yaml.safe_load(rr.render_repo("jidoka", by_webhook, DEPLOY))["jobs"]
+check("jidoka: the release test runs exactly when a webhook deploy would, after the image alone",
+      all(tested_jobs["deploy"][k] == by_webhook_jobs["deploy"][k] for k in ("if", "needs", "runs-on")))
+check("a webhook deploy names no digest", by_webhook_jobs["image"]["outputs"] == {"latest": "${{ steps.latest.outputs.moved }}"}
+      and "digest=" not in work_move(by_webhook_jobs["image"])["run"])
+refuses("a release test beside a webhook", "jidoka", {**table["jidoka"], "deploy_url": "https://example.test/deploy"}, "two ways to ship")
+refuses("a release test off the forge", "jidoka",
+        {**{k: v for k, v in table["jidoka"].items() if k != "side_images"}, "registry": "ghcr"}, "registry: forge")
+refuses("a release test that is no yes or no", "jidoka", {**table["jidoka"], "release_test": "yes"}, "true or false")
 
 # The image family: its publish sits behind every gate, and a pull request never holds the token. On
 # the forge PUBLISH is the token's own guard, so the token is there exactly when the script may push.
@@ -1257,7 +1295,14 @@ def ghcr_twin(repo):
     """The entry as it would be on GHCR: a real forge entry (GS-116 was the first) loses its key."""
     entry = copy.deepcopy(table[repo])
     entry.pop("registry", None)
+    if entry.pop("release_test", False):  # HL-1295: the forge's alone, so its twin ships by the webhook
+        entry["deploy_url"] = "https://example.test/deploy"
     return entry
+
+
+def forge_twin(repo):
+    """The entry as it is, or would be, on the forge."""
+    return {**copy.deepcopy(table[repo]), "registry": "forge"}
 
 
 # The move of :latest (HL-1221) reads the push token in this one line, to trade it at the registry's
@@ -1268,7 +1313,7 @@ MOVE_READS = {"FORGE_REGISTRY_TOKEN":
 
 def mover(step, name):
     return (step.get("name") == "Move latest" and name in MOVE_READS
-            and step.get("run") == rr.move_latest_run("forge")
+            and step.get("run") in (rr.move_latest_run("forge"), rr.move_latest_run("forge", names_digest=True))
             and [line for line in step["run"].splitlines() if name in line] == [MOVE_READS[name]])
 
 
@@ -1307,7 +1352,7 @@ images_family = next(r for r, e in table.items() if e["family"] == "images")
 # checked before its flip as well as after it.
 forge_renders = {}
 for repo in [r for r, e in table.items() if "registry" in rr.FAMILY_KEYS[e["family"]]]:
-    entry = {**ghcr_twin(repo), "registry": "forge"}
+    entry = forge_twin(repo)
     scopes = [rr.SERVICE_EVENTS, *rr.SERVICE_FILES.values()] if entry["family"] == "service" else [rr.SERVICE_EVENTS]
     for events in scopes:
         forge_renders[(repo, tuple(events))] = rr.render_repo(repo, entry, DEPLOY, events=events)
@@ -1353,7 +1398,7 @@ for (repo, events), text in forge_renders.items():
               all(name not in yaml.safe_dump({k: v for k, v in job.items() if k != "steps"}) for job in wf["jobs"].values()))
     family_checks = {"image": image_family_checks, "images": images_family_checks}.get(table[repo]["family"])
     if family_checks:
-        family_checks(f"{repo} forge", {**ghcr_twin(repo), "registry": "forge"}, wf)
+        family_checks(f"{repo} forge", forge_twin(repo), wf)
 
 # The token expressions the renders carry, evaluated here: what a step reads on each event. They are
 # the rendered strings, not FORGE_PUBLISHES, so a constant that drops the guard fails the table.
@@ -2190,6 +2235,15 @@ for name, remote, env in (("a guarded run at the head", FakeRemote(), {}),
     check(f"move: {name} moves :latest to the ref's own bytes",
           code == 0 and said == "moved=true\n" and remote.manifests.get(latest) == (LIST_TYPE, LIST))
     check(f"move: {name} never puts the token in a URL", not any("the-token" in u or "run-token" in u for _, u, _ in requests))
+# HL-1295: what the release test is asked for is the digest of the bytes moved, and a run that moved nothing names none.
+NAMING = rr.move_latest_run("forge", names_digest=True).split("<<'PY'\n", 1)[1].rsplit("PY\n", 1)[0]
+code, said, _, _ = run_py(NAMING, FakeRemote())
+check("move: a move that names its digest names the moved bytes' own",
+      code == 0 and said == f"digest=sha256:{hashlib.sha256(LIST).hexdigest()}\nmoved=true\n")
+code, said, _, _ = run_py(NAMING, FakeRemote(head="b" * 40))
+check("move: a move left to a newer run names no digest", code == 0 and said == "moved=false\n")
+code, said, _, _ = run_py(NAMING, FakeRemote(serves_other=True))
+check("move: a :latest that serves other bytes names no digest", code == 1 and said == "")
 remote = FakeRemote(head="b" * 40)
 code, said, _, requests = run_py(MOVE, remote)
 check("move: a guarded run whose branch moved on leaves :latest alone", code == 0 and said == "moved=false\n" and puts(requests) == [])
@@ -2269,7 +2323,7 @@ for repo, entry in table.items():
               (env.get("VERSION") == "${{ needs.release.outputs.version }}") is (want != "true"))
         if job_id == "image":
             check(f"{repo}/image: a ref is required exactly where a deploy follows",
-                  env["REQUIRE"] == ("true" if "deploy_url" in entry else "false"))
+                  env["REQUIRE"] == ("true" if "deploy_url" in entry or entry.get("release_test") else "false"))
 
 # The publish step's wrapper around the head guard, with python3, tar and ssh stubbed: 0 uploads, 10
 # publishes nothing and passes, anything else fails before any upload.

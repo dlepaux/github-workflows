@@ -13,7 +13,8 @@ Families:
            architecture and merged into one manifest, and image_smoke runs against a release's
            manifest on each architecture's own hardware
   package  gates, then semantic-release, which publishes the package
-  image    gates, then the repo's own build script, publishing from main: no release and no rebuild
+  image    gates, then the repo's own build script, publishing from main: no release and no rebuild.
+           With release_test, its deploy is a test of the image it pushed, whose service ships a green one
   lint     the fleet repos' loopback-binding check
   verify   gates and nothing after them
   pages    one job that builds a static site, and on main uploads it to the edge and proves it serves
@@ -68,7 +69,7 @@ FAMILY_KEYS = {
                 "image_arch", "image_on_every_push", "deploy_rebuild", "registry", "release_push"},
     "package": {"family", "gates", "release_install", "release_install_env", "release_env", "release_push"},
     "image": {"family", "gates", "note", "image_timeout", "image_on_pull_request", "deploy_url", "registry",
-              "side_images"},
+              "side_images", "release_test"},
     "images": {"family", "gates", "note", "images", "deploy_url", "registry", "release_push"},
     "tag-release": {"family", "gates", "note", "release_script", "release_timeout"},
     "lint": {"family", "sources_lock_trigger"},
@@ -567,9 +568,21 @@ MOVE_CREDENTIAL = {
 }
 
 
-def move_latest_run(registry):
+# HL-1295: a release test is asked for the bytes this run pushed, so for their digest and never for a tag, which
+# another run or another repo's token can move. Only a repo that asks for one names it: the others' copies stay.
+MOVE_LAST_LINE = '    print(f"{registry}/{name}:latest is {tag} ({digest})")\n'
+MOVE_NAMES_DIGEST = """\
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        out.write(f"digest={digest}\\n")
+"""
+
+
+def move_latest_run(registry, names_digest=False):
     script = MOVE_LATEST_PY.lstrip("\n").replace("\n\n\ndef fail(", "\n" + MOVE_CREDENTIAL[registry] + "\n\ndef fail(", 1)
     assert "CREDENTIAL = " in script
+    if names_digest:
+        assert script.count(MOVE_LAST_LINE) == 1
+        script = script.replace(MOVE_LAST_LINE, MOVE_LAST_LINE + MOVE_NAMES_DIGEST)
     return "set -euo pipefail\npython3 -I - <<'PY'\n" + script + "PY\n"
 
 
@@ -596,10 +609,11 @@ def release_guard(entry):
     return "true" if entry.get("image_on_every_push") else "release"
 
 
-def move_latest_step(repo, entry, from_step, guard, require, credential, publish=None):
+def move_latest_step(repo, entry, from_step, guard, require, credential, publish=None, names_digest=False):
     """Moves :latest to the ref the step `from_step` named, as MOVE_LATEST_PY says. `guard` is 'true' where
     the run's commit must still be the head, 'release' where its version must be the newest release, or an
-    expression that evaluates to one; `credential` is the push step's own, so it is read exactly where that is."""
+    expression that evaluates to one; `credential` is the push step's own, so it is read exactly where that is.
+    With `names_digest`, the step also outputs the moved image's `digest`."""
     image = f"ghcr.io/dlepaux/{repo}" if registry_of(entry) == "ghcr" else f"{FORGE_REGISTRY}/dlepaux/{repo}"
     return {
         "name": "Move latest",
@@ -614,7 +628,7 @@ def move_latest_step(repo, entry, from_step, guard, require, credential, publish
             **({"PUBLISH": publish} if publish else {}),
             **credential,
         },
-        "run": move_latest_run(registry_of(entry)),
+        "run": move_latest_run(registry_of(entry), names_digest),
     }
 
 
@@ -1089,6 +1103,28 @@ def deploy_job(deploy_step_run, url):
     }
 
 
+# HL-1295: the image goes live only through jidoka-workspace's release test. The repo's own script
+# (Jidoka's JID-594) starts that test, waits for its end and is green only if it is, so this job's end is still
+# the deploy's. It gives up at 120 minutes, and the job's limit leaves it the time to say so. Today the CI
+# runners stop any job at 90 (homelab HL-137), so a wait past that ends red without the script's own words.
+RELEASE_TEST = ".forgejo/prove-release.py"
+
+
+def release_test_job():
+    return {
+        "runs-on": runs_on("medium"),
+        "timeout-minutes": 130,
+        "steps": [CHECKOUT, {
+            "name": "Test the image, which deploys a green one",
+            "env": {
+                "DIGEST": "${{ needs.image.outputs.digest }}",
+                "PROVE_DISPATCH_TOKEN": "${{ secrets.PROVE_DISPATCH_TOKEN }}",
+            },
+            "run": f"python3 -I {RELEASE_TEST}",
+        }],
+    }
+
+
 def registry_of(entry):
     return entry.get("registry", "ghcr")
 
@@ -1460,6 +1496,14 @@ def image_workflow(repo, entry, deploy_step_run):
     """A pull request may build, so a review covers what will ship, but never holds the push token.
     On the forge, PUBLISH is FORGE_PUBLISHES itself, which this family's triggers make the same runs as
     GHCR's condition, so the token is set exactly when the script may push."""
+    release_test = entry.get("release_test", False)
+    if not isinstance(release_test, bool):
+        raise RenderError(f"{repo}: release_test must be true or false, not {release_test!r}")
+    if release_test and "deploy_url" in entry:
+        raise RenderError(f"{repo}: release_test and deploy_url are two ways to ship, and one would go round the test")
+    if release_test and registry_of(entry) != "forge":
+        raise RenderError(f"{repo}: release_test needs registry: forge, where its service reads the image")
+    ships = release_test or "deploy_url" in entry
     gates = gate_jobs(repo, entry)
     side_builds = side_image_pull_request_jobs(repo, entry)
     if side_builds:
@@ -1479,22 +1523,23 @@ def image_workflow(repo, entry, deploy_step_run):
     job.update({
         "runs-on": runs_on("heavy"),
         "timeout-minutes": entry["image_timeout"],
-        "outputs": LATEST_OUTPUT,
+        "outputs": {**LATEST_OUTPUT, "digest": "${{ steps.latest.outputs.digest }}"} if release_test else LATEST_OUTPUT,
         "steps": [CHECKOUT, {"name": "Build, and publish from main", "id": "build", "env": env, "run": BUILD_IMAGE},
                   # A script may name no ref (a versioned tag alone: hermes-image), unless a deploy follows it,
                   # which must then fail loudly, not wait forever on a move that never comes.
-                  move_latest_step(repo, entry, "build", "true", "deploy_url" in entry, credential_of(env), env["PUBLISH"])],
+                  move_latest_step(repo, entry, "build", "true", ships, credential_of(env), env["PUBLISH"],
+                                   names_digest=release_test)],
     })
     jobs = {**gates, "image": job, **side_image_jobs(repo, entry, gates, publishes, env)}
     for name, builds in side_builds.items():
         if set(builds) & set(jobs):
             raise RenderError(f"{repo}/{name}: its pull request jobs {sorted(builds)} take a name another job has")
         jobs.update(builds)
-    if "deploy_url" in entry:
+    if ships:
         # The same condition as PUBLISH: what the image job did not publish must not be deployed, nor
         # what it published while the branch had moved on, as :latest stayed for the newer run.
         jobs["deploy"] = {
-            **deploy_job(deploy_step_run, entry["deploy_url"]),
+            **(release_test_job() if release_test else deploy_job(deploy_step_run, entry["deploy_url"])),
             "needs": "image",
             "if": f"({publishes}) && needs.image.outputs.latest == 'true'",
         }

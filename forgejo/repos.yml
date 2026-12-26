@@ -787,9 +787,10 @@ jidoka:
     runner (HL-1225: two sized jobs never share srv-core's three CI cores), and extras, the wide sweep.
     quality gathers them under the one name main's branch rule and Jidoka's deploy
     read, and fails unless each succeeded. Every push to main builds the
-    arm64 server image, publishes sha-<commit>, moves :latest from main's newest run (HL-1221) and asks srv-apps to deploy it; the deploy
-    guard checks the new image and puts the last one back when it is not healthy (HL-1204). No release
-    commit: Jidoka's main takes pushes only through its approved merges, so nothing here pushes to it.
+    arm64 server image, publishes sha-<commit>, moves :latest from main's newest run (HL-1221) and has jidoka-workspace's
+    release test try that image. The test's service deploys a green one, and the deploy guard puts the last one back when
+    the new one is not healthy (HL-1295, HL-1204). No release commit: Jidoka's main takes pushes only through its approved
+    merges, so nothing here pushes to it.
   gates:
     lint:
       # Either arch (HL-1404): srv-runner-4's x64 first, then the Pis. It publishes nothing and passes no
@@ -903,7 +904,8 @@ jidoka:
       pull_request:
         paths: [sandbox/runner/, .forgejo/build-image.sh, .forgejo/workflows/ci.yml]
         archive: {arch: arm64, env: SANDBOX_ARCHIVE}
-  deploy_url: https://apps.webhook.lepaux.com/deploy
+  # HL-1295: jidoka's own .forgejo/prove-release.py asks for the test and waits for its end.
+  release_test: true
   registry: forge
 chat-model:
   family: service
