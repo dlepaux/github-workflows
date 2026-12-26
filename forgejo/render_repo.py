@@ -1115,7 +1115,7 @@ def release_test_job():
         "runs-on": runs_on("medium"),
         "timeout-minutes": 130,
         "steps": [CHECKOUT, {
-            "name": "Test the image, which deploys a green one",
+            "name": "Test the image, which deploys a green one unless production is newer",
             "env": {
                 "DIGEST": "${{ needs.image.outputs.digest }}",
                 "PROVE_DISPATCH_TOKEN": "${{ secrets.PROVE_DISPATCH_TOKEN }}",
@@ -1543,6 +1543,12 @@ def image_workflow(repo, entry, deploy_step_run):
             "needs": "image",
             "if": f"({publishes}) && needs.image.outputs.latest == 'true'",
         }
+        if release_test:
+            # The test also pulls the side images of the same commit, so it waits for them. It runs when one
+            # failed, and is red by itself then: jidoka-web reads a skipped deploy beside a green image as main
+            # having moved on, and would wait for a later run instead.
+            jobs["deploy"]["needs"] = needing(["image", *entry.get("side_images", {})])
+            jobs["deploy"]["if"] = f"!cancelled() && needs.image.result == 'success' && {jobs['deploy']['if']}"
     workflow = {"name": "CI", "on": GATED_TRIGGERS, "defaults": RUN_DEFAULTS, "jobs": jobs}
     return workflow, note_comment(entry["note"])
 
@@ -1555,8 +1561,8 @@ SIDE_IMAGE_ENV = re.compile(r"^\$\{\{ vars\.[A-Z][A-Z0-9_]* \}\}$")
 
 def side_image_jobs(repo, entry, gates, publishes, push_step_env):
     """Images built beside the main one (JID-61's sandbox), each a job past every gate, on main only,
-    which runs the repo's build script told its name. They publish what the server does not run, so the
-    deploy does not wait on them. A pull request builds them only with `pull_request`, in jobs of their own."""
+    which runs the repo's build script told its name. They publish what the server does not run, so a
+    webhook deploy does not wait on them; a release test does, as it runs them. A pull request builds them only with `pull_request`, in jobs of their own."""
     side = entry.get("side_images", {})
     if not isinstance(side, dict):
         raise RenderError(f"{repo}: side_images must be a mapping of job name to its settings")

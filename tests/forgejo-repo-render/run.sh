@@ -170,12 +170,20 @@ LINT_ON = {
     ]},
     "workflow_dispatch": {},
 }
+
+def needs_of(job):
+    n = job.get("needs", [])
+    return [n] if isinstance(n, str) else list(n)
+
+
 # The image job's PUBLISH condition, and :latest moved: a pull request's or a branch's build is never
 # deployed, nor one whose branch moved on before it published.
 IMAGE_DEPLOY = {
     "ghcr": "(github.ref == 'refs/heads/main' && github.event_name != 'pull_request') && needs.image.outputs.latest == 'true'",
     "forge": f"({rr.FORGE_PUBLISHES}) && needs.image.outputs.latest == 'true'",
 }
+# A release test waits for the side images too, and runs when one failed (HL-1295).
+TESTED_DEPLOY = f"!cancelled() && needs.image.result == 'success' && {IMAGE_DEPLOY['forge']}"
 for repo, wf in rendered.items():
     if table[repo]["family"] == "lint":
         check(f"{repo}: a host repo's triggers put no status on a Renovate branch", wf["on"] == LINT_ON)
@@ -188,6 +196,7 @@ for repo, wf in rendered.items():
                 **({"deploy": DEPLOY_REBUILD} if table[repo].get("deploy_rebuild") else {}),
                 # The image job's PUBLISH condition: a pull request's or a branch's build is never published.
                 **({"deploy": IMAGE_DEPLOY[rr.registry_of(table[repo])]} if table[repo]["family"] == "image" else {}),
+                **({"deploy": TESTED_DEPLOY} if table[repo].get("release_test") else {}),
                 # Its own cases are below: one image's guard, and a deploy past all of them.
                 **({"docker": job.get("if"), "deploy": job.get("if")} if table[repo]["family"] == "images" else {}),
                 **({"release": rr.TAG_PUSH} if table[repo]["family"] == "tag-release" else {}),
@@ -292,6 +301,7 @@ for repo, wf in rendered.items():
         expected = ["docker", "rebuild"] if table[repo].get("deploy_rebuild") else "docker"
         expected = "image" if table[repo]["family"] == "image" else expected
         expected = [f"{n}-image" for n in table[repo]["images"]] if table[repo]["family"] == "images" else expected
+        expected = ["image", "sandbox"] if tested else expected
         check(f"{repo}: deploy follows the image", deploy["needs"] == expected)
         if not tested:
             check(f"{repo}: deploy runs deploy.yml's step", deploy["steps"][0]["run"] == DEPLOY)
@@ -318,8 +328,9 @@ check("jidoka: the deploy job outlasts the script's 120 minutes", tested_jobs["d
 by_webhook = {k: v for k, v in table["jidoka"].items() if k != "release_test"}
 by_webhook["deploy_url"] = "https://example.test/deploy"
 by_webhook_jobs = yaml.safe_load(rr.render_repo("jidoka", by_webhook, DEPLOY))["jobs"]
-check("jidoka: the release test runs exactly when a webhook deploy would, after the image alone",
-      all(tested_jobs["deploy"][k] == by_webhook_jobs["deploy"][k] for k in ("if", "needs", "runs-on")))
+check("jidoka: a webhook deploy waits for the image alone, on the same runner",
+      by_webhook_jobs["deploy"]["needs"] == "image" and by_webhook_jobs["deploy"]["if"] == IMAGE_DEPLOY["forge"]
+      and by_webhook_jobs["deploy"]["runs-on"] == tested_jobs["deploy"]["runs-on"])
 check("a webhook deploy names no digest", by_webhook_jobs["image"]["outputs"] == {"latest": "${{ steps.latest.outputs.moved }}"}
       and "digest=" not in work_move(by_webhook_jobs["image"])["run"])
 refuses("a release test beside a webhook", "jidoka", {**table["jidoka"], "deploy_url": "https://example.test/deploy"}, "two ways to ship")
@@ -338,7 +349,8 @@ def image_family_checks(repo, entry, wf):
         check(f"{repo}: PUBLISH is the token's guard",
               env.get("PUBLISH") == "${{ " + rr.FORGE_PUBLISHES + " }}" and env.get("FORGE_REGISTRY_TOKEN") == rr.FORGE_TOKEN)
         check(f"{repo}: deploys what PUBLISH published",
-              "deploy" not in wf["jobs"] or wf["jobs"]["deploy"].get("if") == IMAGE_DEPLOY["forge"])
+              "deploy" not in wf["jobs"] or wf["jobs"]["deploy"].get("if")
+              == (TESTED_DEPLOY if entry.get("release_test") else IMAGE_DEPLOY["forge"]))
     else:
         check(f"{repo}: a pull request holds no token", "github.event_name != 'pull_request' &&" in env.get("GHCR_WRITE_TOKEN", ""))
         check(f"{repo}: only main publishes", "refs/heads/main" in env.get("PUBLISH", "") and "pull_request" in env.get("PUBLISH", ""))
@@ -407,8 +419,8 @@ def side_image_leg_checks(repo, entry, wf, name, side):
                           "DIGESTS_X64": f"${{{{ needs.{legs[1]}.outputs.digests }}}}"})
     check(f"{repo}/{name}: the merge moves no latest of its own", merge["steps"][-1]["name"] == "Move latest"
           and merge["steps"][-1]["env"]["REQUIRE"] == "false")
-    check(f"{repo}/{name}: the deploy waits on neither leg nor the merge",
-          not {name, *legs} & set(str(jobs.get("deploy", {}).get("needs", "")).replace("'", " ").replace(",", " ").split()))
+    check(f"{repo}/{name}: a webhook deploy waits on neither leg nor the merge, a release test on the merge alone",
+          {name, *legs} & set(needs_of(jobs.get("deploy", {}))) == ({name} if entry.get("release_test") else set()))
 
 
 sided = [r for r, e in table.items() if e.get("side_images")]
@@ -1106,11 +1118,6 @@ import itertools
 import schedule
 
 
-def needs_of(job):
-    n = job.get("needs", [])
-    return [n] if isinstance(n, str) else list(n)
-
-
 def evaluate(expr, event, ref, needs, results, versions, latests=None):
     """The conditions' whole vocabulary; any other word is a NameError, so the case fails loudly."""
     def need(m, value):
@@ -1573,6 +1580,28 @@ for says, broken, event, ref, built in (
         check(f"{where}: main's own legs and merge end {main}",
               results["sandbox-arm64"] == results["sandbox-x64"] == results["sandbox"] == main)
 TREE_SAYS, CHANGED_SAYS = "", "true"
+
+# HL-1295: the release test runs the sandbox image of its commit, so it starts after that job, whatever it ended
+# as: jidoka-web takes a skipped deploy beside a green image for main having moved on. A red image, or one its
+# branch overtook, still skips it, and so does everything that is no publishing run of main.
+for event, ref, image, moved, sandbox, want in (
+    ("push", "refs/heads/main", "success", "true", "success", "success"),
+    ("workflow_dispatch", "refs/heads/main", "success", "true", "failure", "success"),
+    ("push", "refs/heads/main", "success", "false", "success", "skipped"),
+    ("push", "refs/heads/main", "failure", "", "success", "skipped"),
+    ("push", "refs/heads/main", "failure", "", "failure", "skipped"),
+    ("workflow_dispatch", "refs/heads/feature", "success", "true", "success", "skipped"),
+    ("pull_request", "refs/pull/7/head", "success", "true", "success", "skipped"),
+):
+    def outcome(job_id):
+        return {"image": (image, "", moved), "sandbox": (sandbox, "")}.get(job_id, ("success", ""))
+    results, _ = run(jidoka_wf, event, ref, outcome)
+    check(f"jidoka: on {event} {ref}, image {image} moved {moved!r}, sandbox {sandbox}: the release test ends {want}",
+          results["deploy"] == want)
+for broken, sandbox, want in (("quality", "skipped", "skipped"), ("sandbox-x64", "skipped", "success")):
+    results, _ = run(jidoka_wf, "push", "refs/heads/main", lambda j: ("failure" if j == broken else "success", ""))
+    check(f"jidoka: with {broken} red, the sandbox ends {sandbox} and the release test {want}",
+          (results["sandbox"], results["deploy"]) == (sandbox, want))
 
 # The path check itself, run against real repos. Forge-like: a filter is served, and the workspace starts empty.
 changed_step = rendered["jidoka"]["jobs"]["sandbox-changed"]["steps"][0]
