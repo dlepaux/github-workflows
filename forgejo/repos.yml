@@ -931,24 +931,6 @@ chat-model:
   multi_arch: true
   # Publishes to the forge registry (HL-843): GitHub and GHCR are leaving (HL-508).
   registry: forge
-jidoka-smoke:
-  family: image
-  note: |-
-    The toy repo of Jidoka's live smoke run (homelab HL-1263, Jidoka's JID-199 and dev/smoke/toy).
-    test is the pull request's required check; main builds the busybox host, whose /version answers the
-    commit it was built from (the GIT_SHA build arg), and deploys it to srv-apps, where Jidoka's server
-    reads it to know a merge is live.
-  gates:
-    test:
-      class: medium
-      timeout: 5
-      steps:
-      - checkout
-      - name: Test
-        run: sh test.sh
-  image_timeout: 10
-  deploy_url: https://apps.webhook.lepaux.com/deploy
-  registry: forge
 curatarr:
   family: image
   note: |-
