@@ -755,6 +755,9 @@ livrarr-mcp:
   registry: forge
   # Each release asks for the media evals (HER-124).
   evals_trigger: true
+  # The webhook hands the call to the host's image-roller, which rolls the service at once (homelab HL-1471).
+  deploy_url: https://apps.webhook.lepaux.com/deploy
+  deploy_rebuild: true
 shelfwright:
   family: image
   note: |-
