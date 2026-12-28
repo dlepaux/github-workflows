@@ -66,7 +66,7 @@ GATE_REQUIRED = {"class", "timeout", "steps"}
 GATE_KEYS = GATE_REQUIRED | {"env"}
 FAMILY_KEYS = {
     "service": {"family", "gates", "image_timeout", "image_env", "deploy_url", "multi_arch", "image_smoke", "site",
-                "image_arch", "image_on_every_push", "deploy_rebuild", "registry", "release_push"},
+                "image_arch", "image_on_every_push", "deploy_rebuild", "registry", "release_push", "evals_trigger"},
     "package": {"family", "gates", "release_install", "release_install_env", "release_env", "release_push"},
     "image": {"family", "gates", "note", "image_timeout", "image_on_pull_request", "deploy_url", "registry",
               "side_images", "release_test"},
@@ -659,8 +659,8 @@ SOURCES_LOCK_NOTE = """\
 """
 # The key reaches curl on stdin, never argv: a runner's /proc/<pid>/cmdline is world-readable. Only a
 # request that never reached the webhook is retried; a second dispatch would cost a run, not break one.
-SOURCES_LOCK_RUN = r"""set -uo pipefail
-[ -n "$KEY" ] || { echo "::error::SOURCES_LOCK_TRIGGER_KEY is empty: homelab's forgejo_actions_repo_secrets does not hand it to this repo"; exit 1; }
+WEBHOOK_CALL = r"""set -uo pipefail
+[ -n "$KEY" ] || { echo "::error::{secret} is empty: homelab's forgejo_actions_repo_secrets does not hand it to this repo"; exit 1; }
 case "$KEY" in
   *'"'*|*'\'*|*$'\n'*) echo "::error::The key holds a double quote, a backslash or a newline, so it cannot be sent safely"; exit 1 ;;
 esac
@@ -672,16 +672,34 @@ for attempt in 1 2 3; do
   case "$rc" in
     0) break ;;
     6|7|35) echo "::warning::Attempt $attempt never reached the webhook (curl exit $rc)"; [ "$attempt" -lt 3 ] && sleep 20 ;;
-    *) echo "::error::The call may have reached the webhook and failed (curl exit $rc). srv-apps' scheduled run picks the change up."; exit 1 ;;
+    *) echo "::error::The call may have reached the webhook and failed (curl exit $rc). {backstop}"; exit 1 ;;
   esac
 done
-[ "$rc" -eq 0 ] || { echo "::error::The webhook at $URL was unreachable 3 times. srv-apps' scheduled run picks the change up."; exit 1; }
+[ "$rc" -eq 0 ] || { echo "::error::The webhook at $URL was unreachable 3 times. {backstop}"; exit 1; }
 case "$code" in
-  200|202) echo "srv-apps' sources-lock workflow dispatched (HTTP $code)" ;;
-  429) echo "::warning::The webhook's sources-lock cap is spent this hour (HTTP 429). srv-apps' scheduled run picks the change up." ;;
+  200|202) echo "{workflow} dispatched (HTTP $code)" ;;
+  429) echo "::warning::The webhook's {service} cap is spent this hour (HTTP 429). {backstop}" ;;
   *) echo "::error::The webhook answered HTTP $code: $(head -c 300 "$body")"; exit 1 ;;
 esac
 """
+
+
+def webhook_call(**words):
+    """WEBHOOK_CALL for one service. Not str.format: the script is full of braces of its own."""
+    script = WEBHOOK_CALL
+    for name, word in words.items():
+        script = script.replace("{" + name + "}", word)
+    return script
+
+
+SOURCES_LOCK_RUN = webhook_call(secret="SOURCES_LOCK_TRIGGER_KEY", workflow="srv-apps' sources-lock workflow",
+                                service="sources-lock", backstop="srv-apps' scheduled run picks the change up.")
+
+# `evals_trigger: true` on a service adds a job that asks household-mcp-evals to score a release: a model
+# drives the released server against fake backends (HER-124). Its weekly run is the backstop.
+EVALS_URL = "https://apps.webhook.lepaux.com/deploy"
+EVALS_RUN = webhook_call(secret="EVALS_TRIGGER_KEY", workflow="household-mcp-evals' evals workflow",
+                         service="mcp-evals", backstop="The evals' weekly run scores the release.")
 
 
 def runs_on(job_class, arch="arm64"):
@@ -1371,6 +1389,8 @@ def check_service(repo, entry):
         raise RenderError(f"{repo}: deploy_rebuild needs a deploy_url")
     if every_push and "deploy_url" in entry and not deploy_rebuild:
         raise RenderError(f"{repo}: image_on_every_push needs deploy_rebuild, or a push builds and never ships")
+    if not isinstance(entry.get("evals_trigger", False), bool):
+        raise RenderError(f"{repo}: evals_trigger must be true or false, not {entry['evals_trigger']!r}")
 
 
 def service_publishers(repo, entry, gates, events):
@@ -1444,6 +1464,21 @@ def service_deploy(entry, jobs, deploy_step_run):
     }
 
 
+def evals_job():
+    """After the release and beside the image: the evals build the server from its tag, not from the image."""
+    return {
+        "needs": "release",
+        "if": "needs.release.outputs.version != ''",
+        "runs-on": runs_on("medium"),
+        "timeout-minutes": 5,
+        "steps": [{
+            "name": "Ask for the evals",
+            "env": {"URL": EVALS_URL, "KEY": "${{ secrets.EVALS_TRIGGER_KEY }}"},
+            "run": EVALS_RUN,
+        }],
+    }
+
+
 def service_workflow(repo, entry, deploy_step_run, events=SERVICE_EVENTS):
     """The whole service for `events`. With every event it is the one workflow the tests reason about;
     sync-repos.sh writes it as SERVICE_FILES, each the same render for its own events."""
@@ -1460,6 +1495,8 @@ def service_workflow(repo, entry, deploy_step_run, events=SERVICE_EVENTS):
     deploy = service_deploy(entry, jobs, deploy_step_run)
     if deploy:
         jobs["deploy"] = deploy
+    if entry.get("evals_trigger", False) and "push" in events:
+        jobs["evals"] = evals_job()
     # A pull request never publishes a site, and a push is to main, as its trigger says.
     if "site" in entry and events - {"pull_request"}:
         site = site_job(repo, entry["site"])

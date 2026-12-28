@@ -753,6 +753,8 @@ livrarr-mcp:
   image_timeout: 45
   # Publishes to the forge registry (HL-843): GitHub and GHCR are leaving (HL-508).
   registry: forge
+  # Each release asks for the media evals (HER-124).
+  evals_trigger: true
 shelfwright:
   family: image
   note: |-

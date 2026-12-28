@@ -102,7 +102,7 @@ for repo, wf in rendered.items():
     jobs = wf["jobs"]
     if "release" not in jobs:
         continue
-    gates = [j for j in jobs if plain(j) not in ("release", "docker", "rebuild", "deploy", "image", "smoke", "publish-site")]
+    gates = [j for j in jobs if plain(j) not in ("release", "docker", "rebuild", "deploy", "image", "smoke", "publish-site", "evals")]
     needs = jobs["release"].get("needs", [])
     needs = [needs] if isinstance(needs, str) else needs
     check(f"{repo}: release waits for every gate", sorted(needs) == sorted(gates))
@@ -151,6 +151,8 @@ PUBLISHERS = {
     "rebuild": "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')",
     "deploy": None,
     "publish-site": "github.ref == 'refs/heads/main'",
+    # Needs the release, which runs on a push alone (HER-124).
+    "evals": "needs.release.outputs.version != ''",
 }
 EVERY_PUSH_REBUILD = (
     "always() && needs.quality.result == 'success' && (github.event_name == 'schedule' || "
@@ -2092,7 +2094,7 @@ rc=$(sed -n "${n}p" "$STUB/rcs"); [ -n "$rc" ] || rc=$(tail -1 "$STUB/rcs")
 [ "$rc" = 0 ] && printf '%s' "$STUB_CODE"
 exit "$rc"
 """
-def trigger_step(key, rcs, code="202"):
+def trigger_step(key, rcs, code="202", script=rr.SOURCES_LOCK_RUN):
     stub = tempfile.mkdtemp()
     for name, body in (("curl", STUB_CURL), ("sleep", "#!/bin/sh\nexit 0\n")):
         with open(f"{stub}/{name}", "w") as f:
@@ -2104,7 +2106,7 @@ def trigger_step(key, rcs, code="202"):
            "KEY": key, "URL": rr.SOURCES_LOCK_URL}
     # No stdin of its own, so a step that stops feeding curl the key fails here instead of hanging.
     try:
-        run = subprocess.run(["bash", "-c", rr.SOURCES_LOCK_RUN], env=env, text=True, capture_output=True,
+        run = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True,
                              stdin=subprocess.DEVNULL, timeout=30)
     except subprocess.TimeoutExpired:
         return -1, "timed out", 0, "", ""
@@ -2131,6 +2133,21 @@ check("a call that may have arrived is never sent twice", rc == 1 and calls == 1
 for name, key in (("empty", ""), ("a double quote", 'a"b'), ("a backslash", "a\\b"), ("a newline", "a\nb")):
     rc, out, calls, *_ = trigger_step(key, [0])
     check(f"a key holding {name} is refused before any call", rc == 1 and calls == 0 and "::error::" in out)
+
+# A service that opts in asks for the evals of each release (HER-124). The step is the sources lock's
+# script in other words, so its outcomes are held above, and here only its words and where it stands.
+evals = {(r, f) for r, e in table.items() for f in rr.files_of(e)
+         if "EVALS_TRIGGER_KEY" in rr.render_file(r, e, f, DEPLOY)}
+check(f"only livrarr-mcp's push asks for evals ({sorted(evals)})", evals == {("livrarr-mcp", "ci.yml")})
+job = yaml.safe_load(rr.render_file("livrarr-mcp", table["livrarr-mcp"], "ci.yml", DEPLOY))["jobs"]["evals"]
+check("the evals follow the release, not the image", job["needs"] == "release")
+rc, out, calls, argv, stdin = trigger_step(KEY, [0], script=job["steps"][0]["run"])
+check(f"the evals step dispatches and names its workflow ({out.strip()})",
+      rc == 0 and calls == 1 and out == "household-mcp-evals' evals workflow dispatched (HTTP 202)\n")
+check("the evals step keeps the key off argv", KEY not in argv and KEY in stdin)
+for script in (rr.EVALS_RUN, rr.SOURCES_LOCK_RUN):
+    check("no word of the call is left unfilled", not re.search(r"\{(secret|workflow|service|backstop)\}", script))
+refuses("evals_trigger: yes, as a word", "livrarr-mcp", {**table["livrarr-mcp"], "evals_trigger": "yes"}, "true or false")
 
 
 # The move of :latest (HL-1221) and the head guard, run in-process against a fake forge and registry:
