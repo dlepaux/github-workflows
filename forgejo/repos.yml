@@ -1349,6 +1349,11 @@ the-beret-game:
             echo "RUSTUP_HOME=/home/runner-ci/.rustup"
           } >> "$GITHUB_ENV"
       - checkout
+      # Memories live in Jidoka (JID-360): a root memory/ folder or a MEMORY.md anywhere fails the gate.
+      # bash on a missing script exits 127, so the step fails closed if the check is ever removed (HL-1308).
+      # It runs before the LFS fetch and the compile, so a file memory fails the gate in seconds.
+      - name: No file memory
+        run: bash .claude/memory-check.sh
       # The assets are Git LFS objects, which `cargo test` reads as a corrupt glTF while they are
       # ~130-byte pointers. The runner's global git-lfs filter smudges them during the checkout, and
       # that failed run 1 (2026-11-26): the forge's LFS API reads the checkout's `Authorization: token`

@@ -827,6 +827,14 @@ check("jidoka: lint runs the memory check, failing closed (HL-1308)",
 portfolio_runs = [s.get("run") for s in rendered["dlepaux.github.io"]["jobs"]["quality"]["steps"]]
 check("dlepaux.github.io: the gate runs the memory check and the DAL check (GS-151)",
       "bash .claude/memory-check.sh" in portfolio_runs and "npm run check:dal" in portfolio_runs)
+# The béret's memories live in Jidoka too, and its seal holds only if the gate the branch rule requires runs it.
+# It runs before the LFS fetch and the compile, so a file memory fails the gate in seconds.
+beret_steps = [s.get("name") or s.get("run") for s in rendered["the-beret-game"]["jobs"]["check"]["steps"]]
+beret_memory = [s for s in rendered["the-beret-game"]["jobs"]["check"]["steps"] if s.get("name") == "No file memory"]
+check("the-beret-game: the required gate runs the memory check, before the LFS fetch",
+      len(beret_memory) == 1 and beret_memory[0]["run"] == "bash .claude/memory-check.sh"
+      and "Fetch the LFS assets" in beret_steps
+      and beret_steps.index("No file memory") < beret_steps.index("Fetch the LFS assets"))
 
 
 # A pull request that left the sandbox's files alone, and main's push, where its pull request jobs are skipped.
