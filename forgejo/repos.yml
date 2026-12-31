@@ -551,6 +551,11 @@ pedigree-tree:
       timeout: 30
       steps:
       - checkout
+      # Memories live in Jidoka (JID-360): a root memory/ folder or a MEMORY.md anywhere fails the gate.
+      # bash on a missing script exits 127, so the step fails closed if the check is ever removed (HL-1308).
+      # It runs before the install and the canvas compile, so a file memory fails the gate in seconds.
+      - name: No file memory
+        run: bash .claude/memory-check.sh
       # canvas' arm64 prebuilt bundles a libcairo aligned for 4K pages, which a Pi 5's 16K kernel
       # refuses to load, so it is compiled against the host's (homelab roles/ci-toolchain).
       - name: Install
