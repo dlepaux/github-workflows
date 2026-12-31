@@ -1185,6 +1185,10 @@ dlepaux.github.io:
       timeout: 20
       steps:
       - checkout
+      # Memories live in Jidoka (JID-360, GS-151): a root memory/ folder or a MEMORY.md anywhere fails the gate.
+      # bash on a missing script exits 127, so the step fails closed if the check is ever removed (HL-1308).
+      - name: No file memory
+        run: bash .claude/memory-check.sh
       - name: Install
         run: npm ci --no-audit --no-fund
       - name: Generate the Prisma client
@@ -1193,6 +1197,10 @@ dlepaux.github.io:
         run: npm run lint
       - name: Type check
         run: npm run lint:types
+      # Fails if an admin route ships without verifyAdminAuth(). The repo added it to its rendered files
+      # by hand (its 038cabd), so it lives here now, where a re-render keeps it (GS-151).
+      - name: DAL coverage
+        run: npm run check:dal
       - name: Test
         run: npm run test
   image_arch: x64

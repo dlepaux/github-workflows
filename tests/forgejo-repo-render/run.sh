@@ -822,6 +822,11 @@ check("jidoka: every step the one gate ran, run once", steps == {
 memory_step = [s for s in jidoka["lint"]["steps"] if s.get("name") == "No file memory"]
 check("jidoka: lint runs the memory check, failing closed (HL-1308)",
       len(memory_step) == 1 and memory_step[0]["run"] == "bash .claude/memory-check.sh")
+# The portfolio's memories live in Jidoka too (GS-151), and its DAL check was once only in a hand edit of
+# its rendered files, which a re-render would have dropped.
+portfolio_runs = [s.get("run") for s in rendered["dlepaux.github.io"]["jobs"]["quality"]["steps"]]
+check("dlepaux.github.io: the gate runs the memory check and the DAL check (GS-151)",
+      "bash .claude/memory-check.sh" in portfolio_runs and "npm run check:dal" in portfolio_runs)
 
 
 # A pull request that left the sandbox's files alone, and main's push, where its pull request jobs are skipped.
