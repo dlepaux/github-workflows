@@ -835,6 +835,14 @@ check("the-beret-game: the required gate runs the memory check, before the LFS f
       len(beret_memory) == 1 and beret_memory[0]["run"] == "bash .claude/memory-check.sh"
       and "Fetch the LFS assets" in beret_steps
       and beret_steps.index("No file memory") < beret_steps.index("Fetch the LFS assets"))
+# pedigree-tree's memories live in Jidoka too, and its one gate, verify, is the one the branch rule requires.
+# It runs before the install, whose canvas compile is the job's first heavy step.
+pedigree_steps = [s.get("name") or s.get("run") for s in rendered["pedigree-tree"]["jobs"]["verify"]["steps"]]
+pedigree_memory = [s for s in rendered["pedigree-tree"]["jobs"]["verify"]["steps"] if s.get("name") == "No file memory"]
+check("pedigree-tree: the required gate runs the memory check, before the install",
+      len(pedigree_memory) == 1 and pedigree_memory[0]["run"] == "bash .claude/memory-check.sh"
+      and "Install" in pedigree_steps
+      and pedigree_steps.index("No file memory") < pedigree_steps.index("Install"))
 
 
 # A pull request that left the sandbox's files alone, and main's push, where its pull request jobs are skipped.
